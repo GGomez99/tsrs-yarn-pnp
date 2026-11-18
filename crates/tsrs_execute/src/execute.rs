@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use tsrs_ast::new_compiler_diagnostic;
-use tsrs_compiler::{ProgramOptions, new_cached_fs_compiler_host, new_program};
+use tsrs_compiler::{
+    ProgramOptions, new_cached_fs_compiler_host_with_pnp_api, new_program,
+};
 use tsrs_core::P;
 use tsrs_core::tspath;
 use tsrs_diagnostics as diagnostics;
@@ -421,11 +423,16 @@ fn perform_compilation(
         host: content_mapper_host.clone(),
         project: content_mapper_project.clone(),
     };
-    let host = new_cached_fs_compiler_host(
+    let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(sys.fs(), sys.get_current_directory()) {
+        Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
+        None => (sys.fs(), None),
+    };
+    let host = new_cached_fs_compiler_host_with_pnp_api(
         sys.get_current_directory(),
-        sys.fs(),
+        fs,
         sys.default_library_path(),
         Some(extended_config_cache),
+        pnp_api,
         Some(get_trace_from_sys(sys, testing)),
         content_mapper_project,
     );
@@ -507,11 +514,16 @@ fn perform_incremental_compilation(
         host: content_mapper_host.clone(),
         project: content_mapper_project.clone(),
     };
-    let host = new_cached_fs_compiler_host(
+    let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(sys.fs(), sys.get_current_directory()) {
+        Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
+        None => (sys.fs(), None),
+    };
+    let host = new_cached_fs_compiler_host_with_pnp_api(
         sys.get_current_directory(),
-        sys.fs(),
+        fs,
         sys.default_library_path(),
         Some(extended_config_cache),
+        pnp_api,
         Some(get_trace_from_sys(sys, testing)),
         content_mapper_project,
     );

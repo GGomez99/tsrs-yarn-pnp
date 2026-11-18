@@ -9,7 +9,9 @@ use std::time::SystemTime;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{SourceFile, SourceFileParseOptions, new_compiler_diagnostic};
-use tsrs_compiler::{CompilerHost, Program, ProgramOptions, new_compiler_host, new_program};
+use tsrs_compiler::{
+    CompilerHost, Program, ProgramOptions, new_compiler_host_with_pnp_api, new_program,
+};
 use tsrs_contentmapper as contentmapper;
 use tsrs_core::arena::Region;
 use tsrs_core::collections::SyncMap;
@@ -319,12 +321,22 @@ impl Watcher {
     }
 
     fn new_compiler_host(&self, fs: Arc<dyn FS>) -> Arc<dyn CompilerHost> {
-        new_compiler_host(
+        // A watched project that Yarn installed with Plug'n'Play resolves through its manifest, and
+        // the packages the manifest points at are read out of their archives.
+        let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(
+            Arc::clone(&fs),
+            self.sys.get_current_directory(),
+        ) {
+            Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
+            None => (fs, None),
+        };
+        new_compiler_host_with_pnp_api(
             self.sys.get_current_directory(),
             fs,
             self.sys.default_library_path(),
             Some(Arc::clone(&self.extended_config_cache)
                 as Arc<dyn tsoptions::ExtendedConfigCache + Send>),
+            pnp_api,
             Some(crate::execute::get_trace_from_sys(self.sys, self.testing)),
             self.content_mapper_project.clone(),
         )

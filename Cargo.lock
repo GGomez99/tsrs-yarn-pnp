@@ -1253,6 +1253,7 @@ dependencies = [
  "tsrs_fswatch",
  "tsrs_incremental",
  "tsrs_ipc",
+ "tsrs_pnp",
  "tsrs_tsoptions",
  "tsrs_vfs",
 ]

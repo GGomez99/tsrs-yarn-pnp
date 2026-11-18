@@ -64,12 +64,33 @@ pub fn new_cached_fs_compiler_host(
     trace: Option<Box<TraceFn>>,
     content_mapper_project: Option<Arc<dyn Project>>,
 ) -> Arc<dyn CompilerHost> {
+    new_cached_fs_compiler_host_with_pnp_api(
+        current_directory,
+        fs,
+        default_library_path,
+        extended_config_cache,
+        None,
+        trace,
+        content_mapper_project,
+    )
+}
+
+/// `new_cached_fs_compiler_host` for a project that resolves through a manifest.
+pub fn new_cached_fs_compiler_host_with_pnp_api(
+    current_directory: &str,
+    fs: Arc<dyn FS>,
+    default_library_path: &str,
+    extended_config_cache: Option<Arc<dyn ExtendedConfigCache + Send>>,
+    pnp_api: Option<Arc<PnpApi>>,
+    trace: Option<Box<TraceFn>>,
+    content_mapper_project: Option<Arc<dyn Project>>,
+) -> Arc<dyn CompilerHost> {
     new_compiler_host_with_pnp_api(
         current_directory,
         Arc::new(tsrs_vfs::cachedvfs::from(fs)),
         default_library_path,
         extended_config_cache,
-        None,
+        pnp_api,
         trace,
         content_mapper_project,
     )
