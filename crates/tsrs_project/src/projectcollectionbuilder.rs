@@ -126,7 +126,7 @@ pub fn new_project_collection_builder(
     let is_open_overlays = Arc::clone(&overlays);
     ProjectCollectionBuilder {
         ctx: ctx.clone(),
-        pnp_api,
+        pnp_api: pnp_api.clone(),
         to_path: Arc::clone(&fs.to_path),
         compiler_options_for_inferred_projects,
         inferred_content_mappers,
@@ -146,6 +146,7 @@ pub fn new_project_collection_builder(
             extended_config_cache,
             new_snapshot_id,
             Arc::clone(&session_options),
+            pnp_api.clone(),
             custom_config_file_name,
             &LogTree::nil(),
         )),

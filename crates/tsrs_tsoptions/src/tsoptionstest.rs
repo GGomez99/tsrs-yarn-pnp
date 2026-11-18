@@ -55,6 +55,10 @@ impl ParseConfigHost for VfsParseConfigHost {
     fn get_current_directory(&self) -> &str {
         &self.current_directory
     }
+
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
+    }
 }
 
 impl tsrs_module::ResolutionHost for VfsParseConfigHost {

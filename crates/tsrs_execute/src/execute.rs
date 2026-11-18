@@ -10,6 +10,7 @@ use tsrs_compiler::{
 use tsrs_core::P;
 use tsrs_core::tspath;
 use tsrs_diagnostics as diagnostics;
+use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_tsoptions::{self as tsoptions, CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::FS;
 
@@ -23,11 +24,16 @@ use crate::tsc::{
 pub struct SysParseConfigHost {
     sys: &'static dyn System,
     fs: Arc<dyn FS>,
+    /// The manifest of the project being parsed, when Yarn installed it with Plug'n'Play: a config
+    /// that extends a package resolves through it. Read once, when the host is built.
+    pnp_api: Option<Arc<PnpApi>>,
 }
 
 /// The config parse host for `sys` (leaked: tsoptions keeps it for the parsed command line's lifetime).
 pub fn parse_config_host(sys: &'static dyn System) -> &'static SysParseConfigHost {
-    Box::leak(Box::new(SysParseConfigHost { sys, fs: sys.fs() }))
+    let pnp_api =
+        tsrs_pnp::pnp::init_pnp_api(sys.fs(), sys.get_current_directory()).map(Arc::new);
+    Box::leak(Box::new(SysParseConfigHost { sys, fs: sys.fs(), pnp_api }))
 }
 
 impl ParseConfigHost for SysParseConfigHost {
@@ -37,6 +43,10 @@ impl ParseConfigHost for SysParseConfigHost {
 
     fn get_current_directory(&self) -> &str {
         self.sys.get_current_directory()
+    }
+
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
     }
 }
 

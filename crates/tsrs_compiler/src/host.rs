@@ -241,6 +241,7 @@ impl CompilerHost for CompilerHostImpl {
         let sys = ParseConfigHostImpl {
             fs: Arc::clone(&self.fs),
             current_directory: self.current_directory.clone(),
+            pnp_api: self.pnp_api.clone(),
         };
         let (command_line, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file_path(
             file_name,
@@ -257,6 +258,8 @@ impl CompilerHost for CompilerHostImpl {
 struct ParseConfigHostImpl {
     fs: Arc<dyn FS>,
     current_directory: String,
+    /// The manifest of the project whose config is parsed, when Yarn installed it with Plug'n'Play.
+    pnp_api: Option<Arc<PnpApi>>,
 }
 
 impl ParseConfigHost for ParseConfigHostImpl {
@@ -266,5 +269,9 @@ impl ParseConfigHost for ParseConfigHostImpl {
 
     fn get_current_directory(&self) -> &str {
         &self.current_directory
+    }
+
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
     }
 }
