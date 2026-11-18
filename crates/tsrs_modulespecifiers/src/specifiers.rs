@@ -944,7 +944,7 @@ fn try_get_module_name_as_pnp_package(
     };
 
     let mut pnp_package_name = String::new();
-    let from_locator = pnp_api.find_locator(&importing_source_file.file_name()).ok().flatten();
+    let from_locator = pnp_api.find_locator(importing_source_file.file_name()).ok().flatten();
     let to_locator = pnp_api.find_locator(&path_obj.file_name).ok().flatten();
     let mut parts = get_node_module_path_parts(&path_obj.file_name);
 
@@ -965,7 +965,7 @@ fn try_get_module_name_as_pnp_package(
                     // it as [ident, [name, reference]], where the name on the left is what an
                     // import must say and the name on the right is the package it points at, so the
                     // dependency's ident is the specifier (as the reference assigns).
-                    pnp_package_name = dependency.ident.clone();
+                    pnp_package_name.clone_from(&dependency.ident);
                     break;
                 }
             }

@@ -309,7 +309,7 @@ fn test_count_path_components() {
 }
 
 /// A manifest that places `pkg` in the project the way Yarn installs a workspace: not under a
-/// node_modules directory, so only the manifest can name it.
+/// `node_modules` directory, so only the manifest can name it.
 const PNP_MANIFEST: &str = r#"{"dependencyTreeRoots": [{"name": "project", "reference": "workspace:."}], "enableTopLevelFallback": false, "fallbackPool": [], "fallbackExclusionList": [], "packageRegistryData": [["", [["", {"packageLocation": "./", "packageDependencies": [["pkg", "npm:1.0.0"]], "linkType": "SOFT"}]]], ["pkg", [["npm:1.0.0", {"packageLocation": "./packages/pkg/", "packageDependencies": [], "linkType": "HARD"}]]]]}"#;
 
 fn test_source_file(file_name: &str) -> P<SourceFile> {

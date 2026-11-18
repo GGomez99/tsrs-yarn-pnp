@@ -241,8 +241,8 @@ pub(crate) static REGEX_PATTERN_CACHE: LazyLock<
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeModulePathParts {
-    /// Go leaves these three at -1 when a path has no node_modules shape — which is what a path a
-    /// manifest manages has — so they are `None` the way `package_root_index` is.
+    /// Go leaves these three at -1 when a path has no `node_modules` shape — which is what a path
+    /// a manifest manages has — so they are `None` the way `package_root_index` is.
     pub top_level_node_modules_index: Option<usize>,
     pub top_level_package_name_index: Option<usize>,
     pub package_root_index: Option<usize>,
