@@ -8,6 +8,7 @@ use tsrs_compiler::{CompilerHost, Program};
 use tsrs_contentmapper as contentmapper;
 use tsrs_core::collections::{Set, SyncMap, SyncSet, new_set_with_size_hint};
 use tsrs_core::context::Context;
+use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_core::tspath::{self, ComparePathsOptions, Path};
 use tsrs_core::{
     BreadthFirstSearchLevel, BreadthFirstSearchOptions, breadth_first_search_parallel_ex,
@@ -70,6 +71,8 @@ pub struct ProjectCollectionBuilder {
     /// The parse-cache references this clone's programs take (rolled back if the clone unwinds).
     pub(crate) parse_cache_journal: Arc<ParseCacheJournal>,
     pub(crate) content_mapper_host: Option<Arc<dyn contentmapper::Host>>,
+    /// The Yarn Plug'n'Play API for the file system the projects resolve through.
+    pub(crate) pnp_api: Option<Arc<PnpApi>>,
     pub(crate) to_path: ToPath,
 
     pub(crate) ctx: Context,
@@ -115,12 +118,14 @@ pub fn new_project_collection_builder(
     content_mapped_parse_cache: Arc<ContentMappedParseCache>,
     extended_config_cache: Arc<ExtendedConfigCache>,
     content_mapper_host: Option<Arc<dyn contentmapper::Host>>,
+    pnp_api: Option<Arc<PnpApi>>,
     client: Option<Arc<dyn Client>>,
 ) -> ProjectCollectionBuilder {
     let open_files = open_file_paths(&overlays);
     let is_open_overlays = Arc::clone(&overlays);
     ProjectCollectionBuilder {
         ctx: ctx.clone(),
+        pnp_api,
         to_path: Arc::clone(&fs.to_path),
         compiler_options_for_inferred_projects,
         inferred_content_mappers,
@@ -2035,6 +2040,7 @@ impl ProjectCollectionBuilder {
                         project,
                         self,
                         logger.fork("CompilerHost"),
+                        self.pnp_api.clone(),
                     ));
                     let result = project.create_program();
                     let mut watched_files: Vec<String> = Vec::new();

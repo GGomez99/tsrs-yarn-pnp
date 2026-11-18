@@ -2224,7 +2224,7 @@ fn parse_src_compiler() -> ParsedCommandLine {
     let tsconfig_file_name = tspath::combine_paths(&compiler_dir, &["tsconfig.json"]);
     let fs = tsrs_vfs::osvfs::fs();
     let host: &'static VfsParseConfigHost =
-        P::new(VfsParseConfigHost { vfs: fs, current_directory: compiler_dir.clone() }).get();
+        P::new(VfsParseConfigHost { vfs: fs, current_directory: compiler_dir.clone(), pnp_api: None }).get();
     let json_text = fs.read_file(&tsconfig_file_name).unwrap();
     let config_file = new_tsconfig_source_file_from_file_path(
         &tsconfig_file_name,
@@ -2578,7 +2578,7 @@ fn smoke_parse_project_from_env() {
     let dir = tspath::normalize_slashes(&dir);
     let fs = tsrs_vfs::osvfs::fs();
     let host: &'static VfsParseConfigHost =
-        P::new(VfsParseConfigHost { vfs: fs, current_directory: dir.clone() }).get();
+        P::new(VfsParseConfigHost { vfs: fs, current_directory: dir.clone(), pnp_api: None }).get();
     let start = std::time::Instant::now();
     let (parsed, errors) = get_parsed_command_line_of_config_file(
         &tspath::combine_paths(&dir, &["tsconfig.json"]),
@@ -2620,6 +2620,7 @@ fn test_parse_config_borrows_host() {
         ))
         .get(),
         current_directory: "/".to_string(),
+        pnp_api: None,
     };
     let cache = MemoCache::default();
     let parsed = parse_config_with_cache(&host, "/tsconfig.json", &cache);

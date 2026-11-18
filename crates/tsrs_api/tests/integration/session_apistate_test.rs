@@ -34,6 +34,7 @@ fn setup_in(
             ..Default::default()
         }),
         fs: Arc::clone(&fs),
+        pnp_api: None,
         client: None,
         logger: None,
         npm_executor: None,

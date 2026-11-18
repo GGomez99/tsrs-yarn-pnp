@@ -695,6 +695,7 @@ impl Snapshot {
             Arc::clone(&store.content_mapped_parse_cache),
             Arc::clone(&store.extended_config_cache),
             store.content_mapper_host.clone(),
+            store.pnp_api.clone(),
             client,
         );
 

@@ -133,6 +133,13 @@ pub struct Session {
 impl Session {
     /// Go `NewStandaloneSession`.
     pub fn new(options: SessionOptions) -> Arc<Session> {
+        // A project Yarn installed with Plug'n'Play resolves through its manifest, and the packages
+        // the manifest points at are read out of their archives; everything else keeps `options.fs`.
+        let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(Arc::clone(&options.fs), &options.cwd)
+        {
+            Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
+            None => (Arc::clone(&options.fs), None),
+        };
         let init = tsrs_project::SessionInit {
             background_ctx: Context::background(),
             options: Arc::new(tsrs_project::SessionOptions {
@@ -148,7 +155,8 @@ impl Session {
                 debounce_delay: std::time::Duration::ZERO,
                 checker_pool_options: tsrs_project::CheckerPoolOptions::default(),
             }),
-            fs: options.fs,
+            fs,
+            pnp_api,
             client: None,
             logger: None,
             npm_executor: None,

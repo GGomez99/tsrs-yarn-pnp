@@ -101,6 +101,8 @@ pub struct SessionInit {
     pub background_ctx: Context,
     pub options: Arc<SessionOptions>,
     pub fs: Arc<dyn FS>,
+    /// The Yarn Plug'n'Play API for the file system above, when the project is installed that way.
+    pub pnp_api: Option<Arc<tsrs_pnp::pnpapi::PnpApi>>,
     pub client: Option<Arc<dyn Client>>,
     pub logger: Option<Arc<dyn Logger>>,
     pub npm_executor: Option<Arc<dyn ata::NpmExecutor>>,
