@@ -156,4 +156,8 @@ fn zip_uris_parse_to_their_archive_paths() {
         let uri = tsrs_lsproto::DocumentUri(format!("zip://{file_name}"));
         assert_eq!(uri.file_name(), file_name);
     }
+
+    // The degenerate form has no authority and no path, and the reference's parse gives an empty
+    // string for it. It is the case the pinned Go cannot express, so it is pinned here.
+    assert_eq!(tsrs_lsproto::DocumentUri("zip://".to_string()).file_name(), "");
 }

@@ -19,7 +19,20 @@ paste "$TMP" "$TMP.out" > "$OUT/oracle.txt"
 rm -f "$TMP" "$TMP.out"
 wc -l "$OUT/oracle.txt"
 # The reference branch accepts `zip:` for the same shape as `file:` (lsproto.DocumentUri.FileName), which
-# the pinned Go cannot express: it leaves an unknown scheme escaped. Those cases are pinned by
-# `zip_uris_parse_to_their_archive_paths` in crates/tsrs_lsproto/tests/integration/lsp_test.rs, so the
-# generated fixture leaves them out.
-"$BIN/tsrs-oracle-lsproto" filename < "$HERE/uris.txt" | grep -v '^zip:' > "$OUT/filename.txt"
+# the pinned Go cannot express: it leaves an unknown scheme escaped. The generated fixture therefore
+# leaves those inputs out, and they are pinned by `zip_uris_parse_to_their_archive_paths` in
+# crates/tsrs_lsproto/tests/integration/lsp_test.rs instead. The excluded set is listed here and
+# asserted, so an input added to uris.txt without updating this list fails the generator rather than
+# silently losing its coverage.
+EXCLUDED_ZIP_INPUTS='zip://'
+GENERATED=$(mktemp)
+trap 'rm -f "$GENERATED"' EXIT
+"$BIN/tsrs-oracle-lsproto" filename < "$HERE/uris.txt" > "$GENERATED"
+EXCLUDED=$(grep '^zip:' "$GENERATED" || true)
+if [ "$EXCLUDED" != "$EXCLUDED_ZIP_INPUTS" ]; then
+  echo "run.sh: the zip: inputs the pinned Go cannot express changed" >&2
+  printf 'expected:\n%s\nfound:\n%s\n' "$EXCLUDED_ZIP_INPUTS" "$EXCLUDED" >&2
+  echo "pin the new case in crates/tsrs_lsproto/tests/integration/lsp_test.rs and list it here" >&2
+  exit 1
+fi
+grep -v '^zip:' "$GENERATED" > "$OUT/filename.txt"
