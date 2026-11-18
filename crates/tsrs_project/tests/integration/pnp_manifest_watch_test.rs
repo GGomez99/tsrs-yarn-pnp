@@ -22,7 +22,7 @@ fn script(payload: &str) -> String {
     format!("const RAW_RUNTIME_STATE = '{}';", payload.replace('"', "\\\""))
 }
 
-/// A manifest that puts \`pkg\` at \`package_location\` and an \`@types\` package beside it.
+/// A manifest that puts `pkg` at `package_location` and an `@types` package beside it.
 fn payload(package_location: &str) -> String {
     format!(
         r#"{{"dependencyTreeRoots": [{{"name": "project", "reference": "workspace:."}}],

@@ -146,7 +146,7 @@ pub fn new_project_collection_builder(
             extended_config_cache,
             new_snapshot_id,
             Arc::clone(&session_options),
-            pnp_api.clone(),
+            pnp_api,
             custom_config_file_name,
             &LogTree::nil(),
         )),

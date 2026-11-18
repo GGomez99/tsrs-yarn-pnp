@@ -922,7 +922,7 @@ impl Snapshot {
             config,
             Some(auto_imports),
             auto_imports_watch,
-            pnp_api.clone(),
+            pnp_api,
         );
         new_snapshot.parent_id = self.id;
         new_snapshot.project_collection = project_collection;

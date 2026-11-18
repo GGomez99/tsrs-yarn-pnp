@@ -126,6 +126,10 @@ pub fn is_rooted_disk_path(path: &str) -> bool {
 
 // IsZipPath returns true for a path inside a zip archive, either an entry (`a.zip/entry.ts`) or the
 // archive itself (`a.zip`).
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Matches TypeScript's tspath.IsZipPath, which checks the literal .zip suffix."
+)]
 pub fn is_zip_path(path: &str) -> bool {
     path.contains(".zip/") || path.ends_with(".zip")
 }
