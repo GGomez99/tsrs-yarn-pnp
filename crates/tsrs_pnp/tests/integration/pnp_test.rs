@@ -4,7 +4,7 @@ use tsrs_core::compileroptions::CompilerOptions;
 use tsrs_core::json;
 use tsrs_core::tspath;
 use tsrs_pnp::manifestparser::{extract_pnp_data_string_from_path, parse_manifest_from_data, parse_manifest_from_path};
-use tsrs_pnp::pnp::{init_pnp_api, is_pnp_loader_file};
+use tsrs_pnp::pnp::{init_pnp_api, init_pnp_project, is_pnp_loader_file};
 use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_vfs::{osvfs, vfstest, FS};
 
@@ -397,6 +397,33 @@ fn finds_the_closest_manifest_and_refreshes_it() {
 
     assert!(is_pnp_loader_file("/project/.pnp.cjs"));
     assert!(!is_pnp_loader_file("/project/.pnp.data.json"));
+}
+
+#[test]
+fn init_pnp_project_wraps_the_filesystem_and_the_api() {
+    let fs: Arc<dyn FS> = Arc::new(vfstest::from_map(
+        [
+            (
+                "/project/.pnp.cjs",
+                &manifest_script(
+                    r#"{"packageRegistryData": [["", [["", {"packageLocation": "./", "packageDependencies": [["pkg", "npm:1.0.0"]], "linkType": "SOFT"}]]], ["pkg", [["npm:1.0.0", {"packageLocation": "./.yarn/cache/pkg/", "packageDependencies": [], "linkType": "HARD"}]]]]}"#,
+                ),
+            ),
+            ("/project/index.ts", &"export {};".to_string()),
+        ],
+        true,
+    ));
+
+    let (overlay, api) = init_pnp_project(Arc::clone(&fs), "/project/index.ts").expect("manifest");
+    assert_eq!(
+        api.resolve_to_unqualified("pkg", "/project/index.ts").unwrap(),
+        "/project/.yarn/cache/pkg"
+    );
+    // The overlay answers ordinary paths from the file system it wraps, as the entrypoints rely on.
+    assert_eq!(overlay.read_file("/project/index.ts").as_deref(), Some("export {};"));
+    assert!(overlay.file_exists("/project/.pnp.cjs"));
+
+    assert!(init_pnp_project(fs, "/elsewhere/index.ts").is_none());
 }
 
 #[test]

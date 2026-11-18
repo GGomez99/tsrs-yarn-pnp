@@ -23,3 +23,15 @@ pub fn init_pnp_api(fs: Arc<dyn FS>, file_path: &str) -> Option<PnpApi> {
 pub fn is_pnp_loader_file(path: &str) -> bool {
     path.ends_with(".pnp.cjs")
 }
+
+/// The file system and API a compiler host needs for a project Yarn installed with Plug'n'Play.
+///
+/// This is the pair every entrypoint builds in the same way: the API for the closest manifest above
+/// `file_path`, and `fs` wrapped in the archive overlay that reads the packages the manifest
+/// points at. The manifest itself is read from `fs` before it is wrapped, since it is a file in
+/// the project and never inside an archive. `None` means no manifest covers the path, and the
+/// caller keeps `fs` as it is.
+pub fn init_pnp_project(fs: Arc<dyn FS>, file_path: &str) -> Option<(Arc<dyn FS>, Arc<PnpApi>)> {
+    let pnp_api = init_pnp_api(Arc::clone(&fs), file_path)?;
+    Some((Arc::new(crate::pnpvfs_from(fs)), Arc::new(pnp_api)))
+}
