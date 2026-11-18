@@ -1425,8 +1425,10 @@ dependencies = [
  "tsrs_ast",
  "tsrs_core",
  "tsrs_module",
+ "tsrs_parser",
  "tsrs_pnp",
  "tsrs_tsoptions",
+ "tsrs_vfs",
 ]
 
 [[package]]

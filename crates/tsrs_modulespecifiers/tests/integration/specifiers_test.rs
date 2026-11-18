@@ -1,6 +1,9 @@
 // Port of specifiers_test.go.
 
-use tsrs_ast::{Node, SourceFile};
+use std::sync::Arc;
+
+use tsrs_ast::{Node, SourceFile, SourceFileParseOptions};
+use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_core::tspath::{self, Path};
 use tsrs_core::{CompilerOptions, P, RESOLUTION_MODE_NONE, ResolutionMode};
 use tsrs_module::ResolvedModule;
@@ -17,6 +20,7 @@ struct MockModuleSpecifierGenerationHost {
     content_mapper_extensions: Vec<String>,
     use_case_sensitive_file_names: bool,
     symlink_cache: Option<P<KnownSymlinks>>,
+    pnp_api: Option<Arc<PnpApi>>,
 }
 
 impl OutputPathsHost for MockModuleSpecifierGenerationHost {
@@ -37,6 +41,9 @@ impl OutputPathsHost for MockModuleSpecifierGenerationHost {
 impl ModuleSpecifierGenerationHost for MockModuleSpecifierGenerationHost {
     fn get_symlink_cache(&self) -> P<KnownSymlinks> {
         self.symlink_cache.unwrap()
+    }
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
     }
     fn get_global_typings_cache_location(&self) -> String {
         String::new()
@@ -299,4 +306,37 @@ fn test_count_path_components() {
     assert_eq!(count_path_components("./a/b"), 1);
     assert_eq!(count_path_components("../a/b"), 2);
     assert_eq!(count_path_components("a"), 0);
+}
+
+/// A manifest that places `pkg` in the project the way Yarn installs a workspace: not under a
+/// node_modules directory, so only the manifest can name it.
+const PNP_MANIFEST: &str = r#"{"dependencyTreeRoots": [{"name": "project", "reference": "workspace:."}], "enableTopLevelFallback": false, "fallbackPool": [], "fallbackExclusionList": [], "packageRegistryData": [["", [["", {"packageLocation": "./", "packageDependencies": [["pkg", "npm:1.0.0"]], "linkType": "SOFT"}]]], ["pkg", [["npm:1.0.0", {"packageLocation": "./packages/pkg/", "packageDependencies": [], "linkType": "HARD"}]]]]}"#;
+
+fn test_source_file(file_name: &str) -> P<SourceFile> {
+    tsrs_parser::parse_source_file(
+        SourceFileParseOptions { file_name: file_name.to_string(), ..Default::default() },
+        "export {};\n",
+        tsrs_core::ScriptKind::TS,
+    )
+}
+
+#[test]
+fn test_a_manifest_package_is_named_by_its_package_name() {
+    let manifest =
+        tsrs_pnp::manifestparser::parse_manifest_from_data(PNP_MANIFEST, "/project").unwrap();
+    let fs: Arc<dyn tsrs_vfs::FS> = Arc::new(tsrs_vfs::vfstest::from_map::<&str, &str>([], true));
+    let mut host = project_host();
+    host.pnp_api =
+        Some(Arc::new(PnpApi::from_manifest(manifest, fs, "/project/.pnp.cjs")));
+
+    let (specifiers, _) = get_module_specifiers_for_file_with_info(
+        test_source_file("/project/src/main.ts"),
+        "/project/packages/pkg/index.d.ts",
+        &CompilerOptions::default(),
+        &host,
+        &UserPreferences::default(),
+        ModuleSpecifierOptions::default(),
+        true, /*forAutoImports*/
+    );
+    assert_eq!(specifiers, ["pkg"], "the manifest names the package the file belongs to");
 }

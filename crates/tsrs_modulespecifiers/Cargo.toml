@@ -24,6 +24,10 @@ tsrs_tsoptions.workspace = true
 rustc-hash.workspace = true
 regex.workspace = true
 
+[dev-dependencies]
+tsrs_parser.workspace = true
+tsrs_vfs.workspace = true
+
 [lib]
 test = false
 doctest = false
