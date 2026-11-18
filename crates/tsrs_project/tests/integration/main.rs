@@ -4,6 +4,7 @@ mod background {
 mod checkerpool_test;
 mod contentmapper_test;
 mod overlayfs_test;
+mod pnp_manifest_watch_test;
 mod projectcollectionbuilder_test;
 mod projecttestutil;
 mod refcountcache_test;

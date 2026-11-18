@@ -261,11 +261,31 @@ fn clear_cache_reloads_changed_archives() {
     // A rewritten archive is read again without any explicit invalidation.
     assert_eq!(fs.read_file(&entry_path).as_deref(), Some("new"));
 
-    // An archive the file system reports unchanged stays cached until it is cleared.
+    // The cache is dropped when it is asked to be: replaced under the size and modification time the
+    // overlay already read, the archive keeps serving its cached readers until `clear_cache`.
     std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"old")])).unwrap();
     assert_eq!(fs.read_file(&entry_path).as_deref(), Some("old"));
+    let stamp = std::fs::metadata(&zip_file).unwrap();
+    std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"new")])).unwrap();
+    assert_eq!(
+        std::fs::metadata(&zip_file).unwrap().len(),
+        stamp.len(),
+        "the replacement must keep the archive's size for the staleness case"
+    );
+    std::fs::File::options()
+        .write(true)
+        .open(&zip_file)
+        .unwrap()
+        .set_modified(stamp.modified().unwrap())
+        .unwrap();
+
+    assert_eq!(
+        fs.read_file(&entry_path).as_deref(),
+        Some("old"),
+        "an archive the file system reports unchanged stays cached"
+    );
     fs.clear_cache();
-    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("old"));
+    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("new"));
 
     std::fs::remove_dir_all(directory).unwrap();
 }

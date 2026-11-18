@@ -31,6 +31,7 @@ use crate::dirty::{self, Shared, SyncMapEntry, Value};
 use crate::extendedconfigcache::ExtendedConfigCache;
 use crate::filechange::FileChangeSummary;
 use crate::logging::LogTree;
+use crate::watch::PatternsAndIgnored;
 use crate::overlayfs::{OverlayMap, ToPath};
 use crate::parsecache::{ContentMappedParseCache, ParseCache, ParseCacheJournal};
 use crate::project::{
@@ -2102,6 +2103,18 @@ impl ProjectCollectionBuilder {
                     if result.update_kind == ProgramUpdateKind::NewFiles {
                         files_changed = true;
                         project.program_files_watch = project.clone_watchers();
+                        if let Some(manifest_watch) = project.pnp_manifest_watch.clone()
+                            && let Some(pnp_api) = self.pnp_api.as_ref()
+                        {
+                            let manifest_path = pnp_api.get_manifest_path();
+                            if !manifest_path.is_empty() {
+                                project.pnp_manifest_watch =
+                                    Some(manifest_watch.clone_with(PatternsAndIgnored {
+                                        patterns_inside_workspace: vec![manifest_path],
+                                        ..Default::default()
+                                    }));
+                            }
+                        }
                     }
                     project.dirty = false;
                     project.dirty_file_path = Path::default();

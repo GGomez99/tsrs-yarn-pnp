@@ -16,13 +16,13 @@ pub struct PnpMessage {
 
 pub static APPLICATION_ACCESSED_NODE_BUILTIN: PnpMessage = PnpMessage {
     code: 20001,
-    key: "Your_application_tried_to_access_0_While_this_module_is_usually_interpreted_as_a_node_builtin_your_r_20001",
+    key: "Your_application_tried_to_access_0_While_this_module_is_usually_interpreted_as_a_Node_builtin_your_r_20001",
     text: "Your application tried to access '{0}'. While this module is usually interpreted as a Node builtin, your resolver is running inside a non-Node resolution context where such builtins are ignored. Since '{0}' isn't otherwise declared in your dependencies, this makes the require call ambiguous and unsound.\n\nRequired package: {0}{1}\nRequired by: {2}",
 };
 
 pub static X_ACCESSED_NODE_BUILTIN: PnpMessage = PnpMessage {
     code: 20002,
-    key: "_0_tried_to_access_1_While_this_module_is_usually_interpreted_as_a_node_builtin_your_resolver_is_run_20002",
+    key: "_0_tried_to_access_1_While_this_module_is_usually_interpreted_as_a_Node_builtin_your_resolver_is_run_20002",
     text: "{0} tried to access '{1}'. While this module is usually interpreted as a Node builtin, your resolver is running inside a non-Node resolution context where such builtins are ignored. Since '{1}' isn't otherwise declared in {0}'s dependencies, this makes the require call ambiguous and unsound.\n\nRequired package: {1}{2}\nRequired by: {3}",
 };
 

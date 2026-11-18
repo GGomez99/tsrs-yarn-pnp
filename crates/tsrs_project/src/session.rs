@@ -10,6 +10,7 @@ use tsrs_core::context::{CancelFunc, Context, has_locale, with_locale};
 use tsrs_core::tspath::{self, Path};
 use tsrs_core::{CompilerOptions, P, ScriptKind, diff_maps_func};
 use tsrs_ls::autoimport::{ProjectID, RegistryExt};
+use tsrs_pnp::pnp::is_pnp_loader_file;
 use tsrs_ls::lsconv::{self, Converters};
 use tsrs_ls::lsutil::{self, UserPreferences};
 use tsrs_ls::{LanguageService, new_language_service};
@@ -552,7 +553,15 @@ impl Session {
         for change in changes {
             let kind = match change.type_ {
                 lsproto::FileChangeType::CREATED => FileChangeKind::WatchCreate,
-                lsproto::FileChangeType::CHANGED => FileChangeKind::WatchChange,
+                lsproto::FileChangeType::CHANGED => {
+                    // A rewritten manifest installs a different dependency tree, so everything the
+                    // snapshot cached for the old one is stale.
+                    if is_pnp_loader_file(&change.uri.file_name()) {
+                        FileChangeKind::WatchPnpInstall
+                    } else {
+                        FileChangeKind::WatchChange
+                    }
+                }
                 lsproto::FileChangeType::DELETED => FileChangeKind::WatchDelete,
                 _ => continue, // Ignore unknown change types.
             };
@@ -1874,6 +1883,11 @@ impl Session {
                 None,
                 added_project.content_mapper_watch.as_ref(),
             ));
+            errors.extend(self.update_watch(
+                &ctx,
+                None,
+                added_project.pnp_manifest_watch.as_ref(),
+            ));
         }
         for removed_project in &removed_projects {
             errors.extend(self.update_watch(
@@ -1885,6 +1899,11 @@ impl Session {
             errors.extend(self.update_watch(
                 &ctx,
                 removed_project.content_mapper_watch.as_ref(),
+                None,
+            ));
+            errors.extend(self.update_watch(
+                &ctx,
+                removed_project.pnp_manifest_watch.as_ref(),
                 None,
             ));
         }
@@ -1922,6 +1941,19 @@ impl Session {
                     &ctx,
                     None,
                     new_project.content_mapper_watch.as_ref(),
+                ));
+            }
+            if old_project.pnp_manifest_watch.id() != new_project.pnp_manifest_watch.id() {
+                errors.extend(self.update_watch(
+                    &ctx,
+                    old_project.pnp_manifest_watch.as_ref(),
+                    new_project.pnp_manifest_watch.as_ref(),
+                ));
+            } else if self.watches.is_pending(&new_project.pnp_manifest_watch.id()) {
+                errors.extend(self.update_watch(
+                    &ctx,
+                    None,
+                    new_project.pnp_manifest_watch.as_ref(),
                 ));
             }
         }
