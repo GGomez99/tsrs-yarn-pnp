@@ -6,6 +6,7 @@ use tsrs_contentmapper::{self as contentmapper, Mapper, Project};
 use tsrs_core::tspath::Path;
 use tsrs_core::{P, ensure_script_kind_from_file_name};
 use tsrs_diagnostics::Message;
+use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_tsoptions::{ExtendedConfigCache, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::FS;
 
@@ -17,6 +18,10 @@ pub trait CompilerHost: Send + Sync {
     fn default_library_path(&self) -> &str;
     fn get_current_directory(&self) -> &str;
     fn trace(&self, msg: &'static Message, args: &[&dyn Display]);
+    /// The Yarn Plug'n'Play API when the project is installed that way.
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        None
+    }
     fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>>;
     // GetContentMappedSourceFile produces the source file for a content-mapped (foreign) file by running
     // the given mapper's transform on the file's content. The caller resolves the mapper (and owns the
@@ -45,6 +50,7 @@ pub struct CompilerHostImpl {
     fs: Arc<dyn FS>,
     default_library_path: String,
     extended_config_cache: Option<Arc<dyn ExtendedConfigCache + Send>>,
+    pnp_api: Option<Arc<PnpApi>>,
     trace: Box<TraceFn>,
     content_mapper_project: Option<Arc<dyn Project>>,
 }
@@ -58,11 +64,12 @@ pub fn new_cached_fs_compiler_host(
     trace: Option<Box<TraceFn>>,
     content_mapper_project: Option<Arc<dyn Project>>,
 ) -> Arc<dyn CompilerHost> {
-    new_compiler_host(
+    new_compiler_host_with_pnp_api(
         current_directory,
         Arc::new(tsrs_vfs::cachedvfs::from(fs)),
         default_library_path,
         extended_config_cache,
+        None,
         trace,
         content_mapper_project,
     )
@@ -77,12 +84,35 @@ pub fn new_compiler_host(
     trace: Option<Box<TraceFn>>,
     content_mapper_project: Option<Arc<dyn Project>>,
 ) -> Arc<dyn CompilerHost> {
+    new_compiler_host_with_pnp_api(
+        current_directory,
+        fs,
+        default_library_path,
+        extended_config_cache,
+        None,
+        trace,
+        content_mapper_project,
+    )
+}
+
+/// `host.go:55` with the Plug'n'Play API the compiler resolves through. `new_compiler_host` is this
+/// without a manifest, which is Go's `NewCompilerHost(..., nil, ...)`.
+pub fn new_compiler_host_with_pnp_api(
+    current_directory: &str,
+    fs: Arc<dyn FS>,
+    default_library_path: &str,
+    extended_config_cache: Option<Arc<dyn ExtendedConfigCache + Send>>,
+    pnp_api: Option<Arc<PnpApi>>,
+    trace: Option<Box<TraceFn>>,
+    content_mapper_project: Option<Arc<dyn Project>>,
+) -> Arc<dyn CompilerHost> {
     let trace = trace.unwrap_or_else(|| Box::new(|_: &'static Message, _: &[&dyn Display]| {}));
     Arc::new(CompilerHostImpl {
         current_directory: current_directory.to_string(),
         fs,
         default_library_path: default_library_path.to_string(),
         extended_config_cache,
+        pnp_api,
         trace,
         content_mapper_project,
     })
@@ -117,6 +147,10 @@ pub fn get_content_mapped_source_files_with(
 impl CompilerHost for CompilerHostImpl {
     fn fs(&self) -> &dyn FS {
         &*self.fs
+    }
+
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
     }
 
     fn default_library_path(&self) -> &str {
