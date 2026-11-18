@@ -41,7 +41,7 @@ impl<F: FS> PnpVfs<F> {
     }
 
     fn zip_location(&self, path: &str) -> Result<Option<ZipLocation>, ()> {
-        if !is_zip_path(path) {
+        if !tspath::is_zip_path(path) {
             return Ok(None);
         }
 
@@ -430,10 +430,6 @@ fn zip_datetime_to_system_time(value: zip::DateTime) -> Option<SystemTime> {
 )]
 fn is_zip_archive_path(path: &str) -> bool {
     path.ends_with(".zip")
-}
-
-fn is_zip_path(path: &str) -> bool {
-    is_zip_archive_path(path) || path.contains(".zip/")
 }
 
 fn split_zip_path(path: &str) -> (&str, &str) {
