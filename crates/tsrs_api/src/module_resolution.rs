@@ -14,6 +14,7 @@ use tsrs_module::{
     DiagAndArgs, ResolutionData, ResolutionHost, ResolvedModule, ResolvedProjectReference,
     ResolvedTypeReferenceDirective, Resolver, ResolverOptions,
 };
+use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_project::ModuleResolverFactory;
 use tsrs_vfs::FS;
 
@@ -429,6 +430,8 @@ impl ModuleResolverFactory for Factory {
 struct FsHost {
     fs: Arc<dyn FS>,
     cwd: String,
+    /// The manifest the request resolves through, when Yarn installed the project that way.
+    pnp_api: Option<Arc<PnpApi>>,
 }
 
 impl ResolutionHost for FsHost {
@@ -437,6 +440,9 @@ impl ResolutionHost for FsHost {
     }
     fn get_current_directory(&self) -> &str {
         &self.cwd
+    }
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
     }
 }
 
@@ -605,7 +611,10 @@ impl Session {
             } else {
                 self.fs()
             };
-            call_host = FsHost { fs, cwd: cwd.clone() };
+            // The request resolves the way a program built for this file system would: through the
+            // manifest, when one covers it.
+            let pnp_api = tsrs_pnp::pnp::init_pnp_api(Arc::clone(&fs), &cwd).map(Arc::new);
+            call_host = FsHost { fs, cwd: cwd.clone(), pnp_api };
             let mut options = ResolverOptions::new(&call_host, data.compiler_options);
             options.extra_extensions = extra_extensions;
             Box::new(tsrs_module::new_resolver(options))

@@ -91,6 +91,12 @@ fn a_rewritten_manifest_refreshes_locations_and_type_roots() {
     );
 
     assert!(program_has(&session, FIRST_DECLARATION), "the package did not resolve");
+    // The language service host answers with the snapshot's manifest, which the auto-import and
+    // source-definition resolvers read.
+    assert!(
+        tsrs_ls::Host::pnp_api(&*session.snapshot()).is_some(),
+        "the snapshot did not carry the manifest"
+    );
     assert!(!program_has(&session, SECOND_DECLARATION));
     // The manifest's type roots reach the program through the automatic type directives.
     assert!(program_has(&session, TYPES_DECLARATION), "the type root did not resolve");

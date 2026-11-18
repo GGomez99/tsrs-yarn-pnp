@@ -12,6 +12,7 @@ use tsrs_core::{CompilerOptions, P, ProjectReference};
 use tsrs_ls::autoimport::{self, ProjectID, RegistryCloneHost};
 use tsrs_ls::lsconv::{self, Converters};
 use tsrs_ls::lsutil::UserPreferences;
+use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_ls::sourcemap::ECMALineInfo;
 use tsrs_lsproto as lsproto;
 use tsrs_module::{Resolver, ResolverOptions};
@@ -45,6 +46,9 @@ use crate::watch::WatchedFiles;
 // programs), the `Arc` only keeps the memory alive (docs/LSP.md "Threading model").
 pub struct Snapshot {
     host: Arc<SnapshotHost>,
+    /// The manifest this snapshot resolves through, already refreshed when the snapshot replaced an
+    /// install (Go `snapshot.go`'s `pnpApi`).
+    pub(crate) pnp_api: Option<Arc<PnpApi>>,
     pub(crate) id: u64,
     pub(crate) parent_id: u64,
     ref_count: AtomicU32,
@@ -111,11 +115,13 @@ impl SnapshotHost {
         user_preferences: UserPreferences,
         auto_imports: Option<Arc<autoimport::Registry>>,
         auto_imports_watch: Option<Arc<WatchedFiles<FxHashMap<Path, String>>>>,
+        pnp_api: Option<Arc<PnpApi>>,
     ) -> Snapshot {
         let overlays = snapshot_overlays(&fs);
         let line_map_fs = Arc::clone(&fs);
         Snapshot {
             host: Arc::clone(self),
+            pnp_api,
             id,
             parent_id: 0,
             ref_count: AtomicU32::new(1),
@@ -707,7 +713,7 @@ impl Snapshot {
             Arc::clone(&store.content_mapped_parse_cache),
             Arc::clone(&store.extended_config_cache),
             store.content_mapper_host.clone(),
-            pnp_api,
+            pnp_api.clone(),
             client,
         );
 
@@ -866,6 +872,7 @@ impl Snapshot {
             Arc::clone(&fs),
             &store.options.current_directory,
             Arc::clone(&store.to_path),
+            pnp_api.clone(),
         );
         let mut open_files: FxHashMap<Path, String> = FxHashMap::default();
         // pure map inserts; Go ranges the map too
@@ -915,6 +922,7 @@ impl Snapshot {
             config,
             Some(auto_imports),
             auto_imports_watch,
+            pnp_api.clone(),
         );
         new_snapshot.parent_id = self.id;
         new_snapshot.project_collection = project_collection;
@@ -1097,6 +1105,10 @@ impl tsrs_ls::Host for Snapshot {
     // snapshot.go:270
     fn use_case_sensitive_file_names(&self) -> bool {
         self.fs.fs.use_case_sensitive_file_names()
+    }
+
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
     }
 
     // snapshot.go:285

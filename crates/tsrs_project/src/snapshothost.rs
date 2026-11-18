@@ -255,6 +255,7 @@ impl SnapshotHost {
                     PatternsAndIgnored { patterns_inside_workspace: patterns, ..Default::default() }
                 }),
             )),
+            self.pnp_api.clone(),
         ))
     }
 
