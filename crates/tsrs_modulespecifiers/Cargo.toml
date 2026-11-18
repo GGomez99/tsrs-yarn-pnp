@@ -19,6 +19,7 @@ workspace = true
 tsrs_core.workspace = true
 tsrs_ast.workspace = true
 tsrs_module.workspace = true
+tsrs_pnp.workspace = true
 tsrs_tsoptions.workspace = true
 rustc-hash.workspace = true
 regex.workspace = true

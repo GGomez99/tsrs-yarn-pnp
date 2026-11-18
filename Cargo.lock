@@ -1425,6 +1425,7 @@ dependencies = [
  "tsrs_ast",
  "tsrs_core",
  "tsrs_module",
+ "tsrs_pnp",
  "tsrs_tsoptions",
 ]
 
