@@ -191,12 +191,13 @@ struct ZipEntry {
     index: usize,
     size: i64,
     mod_time: Option<SystemTime>,
+    mode: FileMode,
 }
 
 struct ZipArchiveData {
     bytes: Arc<[u8]>,
     files: FxHashMap<String, ZipEntry>,
-    directories: FxHashSet<String>,
+    directories: FxHashMap<String, FileMode>,
     accessible_entries: FxHashMap<String, Entries>,
 }
 
@@ -208,18 +209,22 @@ impl ZipArchiveData {
     fn new(bytes: Vec<u8>) -> Option<Self> {
         let bytes: Arc<[u8]> = bytes.into();
         let mut zip = ZipArchive::new(Cursor::new(Arc::clone(&bytes))).ok()?;
+        let repeated_names = repeated_central_directory_names(&bytes, zip.central_directory_start());
         let mut files = FxHashMap::default();
-        let mut directories = FxHashSet::default();
-        directories.insert(String::new());
+        let mut directories = FxHashMap::default();
+        directories.insert(String::new(), entry_mode(None, true));
+        let mut listed = FxHashSet::default();
 
         for index in 0..zip.len() {
-            let (name, is_directory, size, mod_time) = {
+            let (raw_name, name, is_directory, size, mod_time, mode) = {
                 let entry = zip.by_index(index).ok()?;
                 (
+                    entry.name_raw().to_vec(),
                     entry.name().to_string(),
                     entry.is_dir(),
                     entry.size().min(i64::MAX as u64) as i64,
                     entry.last_modified().and_then(zip_datetime_to_system_time),
+                    entry_mode(entry.unix_mode(), entry.is_dir()),
                 )
             };
             let Some(name) = normalize_archive_name(&name) else {
@@ -228,22 +233,36 @@ impl ZipArchiveData {
             if name.is_empty() {
                 continue;
             }
-            if is_directory {
-                directories.insert(name.clone());
-            } else {
-                files.insert(name.clone(), ZipEntry { index, size, mod_time });
+            // A name the archive records twice, literally or after normalization, must not resolve:
+            // serving either payload would make the read depend on the order the archive lists them.
+            if repeated_names.contains(&raw_name) {
+                continue;
             }
+            if !listed.insert(name.clone()) {
+                files.remove(&name);
+                directories.remove(&name);
+                continue;
+            }
+            if is_directory {
+                directories.insert(name.clone(), mode);
+            } else {
+                files.insert(name.clone(), ZipEntry { index, size, mod_time, mode });
+            }
+        }
 
+        // Directories the archive does not list as entries, but that its entries live in.
+        let names: Vec<String> = files.keys().chain(directories.keys()).cloned().collect();
+        for name in names {
             let mut parent = directory_of(&name);
             while !parent.is_empty() {
-                directories.insert(parent.to_string());
+                directories.entry(parent.to_string()).or_insert_with(|| entry_mode(None, true));
                 parent = directory_of(parent);
             }
         }
 
         let mut accessible_entries = FxHashMap::<String, Entries>::default();
         accessible_entries.entry(String::new()).or_default();
-        for directory in &directories {
+        for directory in directories.keys() {
             if directory.is_empty() {
                 continue;
             }
@@ -274,7 +293,7 @@ impl ZipArchiveData {
     }
 
     fn directory_exists(&self, path: &str) -> bool {
-        self.directories.contains(path)
+        self.directories.contains_key(path)
     }
 
     fn read_file(&self, path: &str) -> Option<Vec<u8>> {
@@ -298,21 +317,65 @@ impl ZipArchiveData {
             return Some(FileInfo {
                 name: name_of(path).to_string(),
                 size: entry.size,
-                mode: FileMode::from_bits_retain(0o444),
+                mode: entry.mode,
                 mod_time: entry.mod_time,
             });
         }
-        if self.directories.contains(path) {
+        if let Some(mode) = self.directories.get(path) {
             return Some(FileInfo {
                 name: if path.is_empty() { name_of(archive_path) } else { name_of(path) }
                     .to_string(),
                 size: 0,
-                mode: FileMode::Dir | FileMode::from_bits_retain(0o555),
+                mode: *mode,
                 mod_time: None,
             });
         }
         None
     }
+}
+
+/// The mode TypeScript reports for a zip entry: the header's Unix permission bits when the archive
+/// records them, and the conventional directory/file modes otherwise.
+fn entry_mode(unix_mode: Option<u32>, is_directory: bool) -> FileMode {
+    let permissions = match unix_mode {
+        Some(mode) => mode & FileMode::Perm.bits(),
+        None if is_directory => 0o755,
+        None => 0o644,
+    };
+    FileMode::from_bits_retain(permissions)
+        | if is_directory { FileMode::Dir } else { FileMode::None }
+}
+
+const CENTRAL_RECORD_HEADER: usize = 46;
+const CENTRAL_RECORD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+
+/// The raw names the archive's central directory records more than once. The zip reader keeps one
+/// entry per name and overwrites the earlier record, so a name recorded twice would silently serve
+/// whichever payload it parsed last; only the central directory still shows the repeat.
+fn repeated_central_directory_names(bytes: &[u8], directory_start: u64) -> FxHashSet<Vec<u8>> {
+    let mut names = FxHashSet::default();
+    let mut repeated = FxHashSet::default();
+    let Ok(mut offset) = usize::try_from(directory_start) else {
+        return repeated;
+    };
+    while let Some(record) = bytes.get(offset..offset + CENTRAL_RECORD_HEADER) {
+        if record[..4] != CENTRAL_RECORD_SIGNATURE {
+            break;
+        }
+        let name_length = usize::from(u16::from_le_bytes([record[28], record[29]]));
+        let extra_length = usize::from(u16::from_le_bytes([record[30], record[31]]));
+        let comment_length = usize::from(u16::from_le_bytes([record[32], record[33]]));
+        let Some(name) =
+            bytes.get(offset + CENTRAL_RECORD_HEADER..offset + CENTRAL_RECORD_HEADER + name_length)
+        else {
+            break;
+        };
+        if !names.insert(name.to_vec()) {
+            repeated.insert(name.to_vec());
+        }
+        offset += CENTRAL_RECORD_HEADER + name_length + extra_length + comment_length;
+    }
+    repeated
 }
 
 fn zip_datetime_to_system_time(value: zip::DateTime) -> Option<SystemTime> {
