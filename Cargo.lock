@@ -1550,6 +1550,7 @@ dependencies = [
  "tsrs_diagnostics",
  "tsrs_incremental",
  "tsrs_parser",
+ "tsrs_pnp",
  "tsrs_scanner",
  "tsrs_sourcemap",
  "tsrs_tsoptions",

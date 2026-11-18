@@ -48,6 +48,9 @@ impl CompilerHost for CachedCompilerHost {
     fn trace(&self, msg: &'static tsrs_diagnostics::Message, args: &[&dyn std::fmt::Display]) {
         self.inner.trace(msg, args);
     }
+    fn pnp_api(&self) -> Option<&tsrs_pnp::pnpapi::PnpApi> {
+        self.inner.pnp_api()
+    }
     fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
         let text = self.fs().read_file(&opts.file_name)?;
         let script_kind = tsrs_core::get_script_kind_from_file_name(&opts.file_name);
@@ -299,6 +302,13 @@ fn compile_files_ex(
         None => fs,
     };
 
+    // A case whose inputs include a manifest resolves through it, and its packages come out of the
+    // archives it points at.
+    let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(Arc::clone(&fs), current_directory) {
+        Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
+        None => (fs, None),
+    };
+
     let config_file = tsconfig.and_then(|t| t.config_file);
     let errors = tsconfig.map_or_default(|t| t.errors.clone());
     let base_directory = tsconfig
@@ -318,8 +328,15 @@ fn compile_files_ex(
     config.errors = errors;
     let config = P::new(config);
 
-    let inner =
-        compiler::new_compiler_host(current_directory, fs, &bundled::lib_path(), None, None, None);
+    let inner = compiler::new_compiler_host_with_pnp_api(
+        current_directory,
+        fs,
+        &bundled::lib_path(),
+        None,
+        pnp_api,
+        None,
+        None,
+    );
     let host: Arc<dyn CompilerHost> = Arc::new(CachedCompilerHost { inner });
     if let Some(recorder) = recorder {
         let (diagnostics, program, emit_result) = crate::emit_harness::compile_files_with_host_emit(
