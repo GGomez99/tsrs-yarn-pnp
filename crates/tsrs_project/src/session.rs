@@ -555,8 +555,9 @@ impl Session {
                 lsproto::FileChangeType::CREATED => FileChangeKind::WatchCreate,
                 lsproto::FileChangeType::CHANGED => {
                     // A rewritten manifest installs a different dependency tree, so everything the
-                    // snapshot cached for the old one is stale.
-                    if is_pnp_loader_file(&change.uri.file_name()) {
+                    // snapshot cached for the old one is stale — but only a session that has a
+                    // manifest has anything to refresh.
+                    if snapshot.pnp_api.is_some() && is_pnp_loader_file(&change.uri.file_name()) {
                         FileChangeKind::WatchPnpInstall
                     } else {
                         FileChangeKind::WatchChange

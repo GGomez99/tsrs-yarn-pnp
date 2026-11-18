@@ -1069,6 +1069,12 @@ impl Program {
     }
 
     // program.go:538
+    // program.go, `PnpApi()`: the program resolves through the manifest of the project it was
+    // built for.
+    pub fn pnp_api(&self) -> Option<&tsrs_pnp::pnpapi::PnpApi> {
+        self.host().pnp_api()
+    }
+
     pub fn host(&self) -> &Arc<dyn CompilerHost> {
         &self.host
     }

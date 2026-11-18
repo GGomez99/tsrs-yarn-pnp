@@ -125,3 +125,36 @@ fn a_rewritten_manifest_refreshes_locations_and_type_roots() {
         "the program kept the location of the replaced install"
     );
 }
+
+#[test]
+fn the_program_names_a_manifest_package_by_its_package_name() {
+    // End to end: a session built on a manifest, a real program, and the specifier generation the
+    // auto-import paths call. Nothing here injects the manifest into a mock host.
+    let files = files("./first/");
+    let borrowed: Vec<(&str, &str)> =
+        files.iter().map(|(name, content)| (*name, content.as_str())).collect();
+    let (mut init, _utils) = projecttestutil::get_session_init_options(&borrowed, None);
+    init.pnp_api = init_pnp_api(Arc::clone(&init.fs), "/").map(Arc::new);
+    let session = new_session(&init);
+    session.did_open_file(
+        &ctx(),
+        uri("file:///src/index.ts"),
+        1,
+        SOURCE_CONTENT.to_string(),
+        lsproto::LanguageKind::TYPE_SCRIPT,
+    );
+
+    let service = session.get_language_service(&ctx(), &uri("file:///src/index.ts")).unwrap();
+    let program = service.get_program();
+    let importing = program.get_source_file(SOURCE).expect("the project file is in the program");
+    let (specifiers, _) = tsrs_modulespecifiers::get_module_specifiers_for_file_with_info(
+        importing,
+        FIRST_DECLARATION,
+        &tsrs_core::CompilerOptions::default(),
+        program,
+        &tsrs_modulespecifiers::UserPreferences::default(),
+        tsrs_modulespecifiers::ModuleSpecifierOptions::default(),
+        true, /*forAutoImports*/
+    );
+    assert_eq!(specifiers, ["pkg"], "the manifest names the package the program resolved");
+}

@@ -35,6 +35,7 @@ rustc-hash.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]
+tsrs_modulespecifiers.workspace = true
 tsrs_contentmappertest.workspace = true
 tsrs_ipc.workspace = true
 
