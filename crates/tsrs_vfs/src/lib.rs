@@ -9,6 +9,7 @@ pub mod cachedvfs;
 pub mod internal;
 pub mod iovfs;
 pub mod osvfs;
+pub mod pnpvfs;
 pub mod trackingvfs;
 pub mod vfsmatch;
 pub mod vfstest;

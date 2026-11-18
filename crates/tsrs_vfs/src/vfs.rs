@@ -16,6 +16,11 @@ pub trait FS: Send + Sync {
     // If the file fails to be read, the result is None.
     fn read_file(&self, path: &str) -> Option<String>;
 
+    /// Reads a file without decoding its contents as text.
+    fn read_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        self.read_file(path).map(String::into_bytes)
+    }
+
     fn write_file(&self, path: &str, data: &str) -> Result<(), String>;
 
     // AppendFile appends data to the file at path, creating it if it does not exist.
@@ -51,6 +56,9 @@ macro_rules! forward_fs {
         }
         fn read_file(&self, path: &str) -> Option<String> {
             (**self).read_file(path)
+        }
+        fn read_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+            (**self).read_file_bytes(path)
         }
         fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
             (**self).write_file(path, data)
