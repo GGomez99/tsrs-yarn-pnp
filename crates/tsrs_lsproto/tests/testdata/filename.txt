@@ -24,5 +24,4 @@ vscode-vfs://github/microsoft/typescript/src/a.ts	^/~ts-uri~/vscode-vfs/github/m
 http://example.com/a.ts	^/~ts-uri~/http/example.com/a.ts
 bundled:///libs/lib.d.ts	bundled:///libs/lib.d.ts
 noscheme	PANIC invalid URI: noscheme
-zip://	^/~ts-uri~/zip/~ts-uri-escape~~/~ts-uri-no-path~~
 ^/scheme/authority/path	PANIC invalid URI: ^/scheme/authority/path

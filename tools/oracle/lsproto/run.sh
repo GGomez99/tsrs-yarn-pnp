@@ -18,4 +18,8 @@ TMP=$(mktemp)
 paste "$TMP" "$TMP.out" > "$OUT/oracle.txt"
 rm -f "$TMP" "$TMP.out"
 wc -l "$OUT/oracle.txt"
-"$BIN/tsrs-oracle-lsproto" filename < "$HERE/uris.txt" > "$OUT/filename.txt"
+# The reference branch accepts `zip:` for the same shape as `file:` (lsproto.DocumentUri.FileName), which
+# the pinned Go cannot express: it leaves an unknown scheme escaped. Those cases are pinned by
+# `zip_uris_parse_to_their_archive_paths` in crates/tsrs_lsproto/tests/integration/lsp_test.rs, so the
+# generated fixture leaves them out.
+"$BIN/tsrs-oracle-lsproto" filename < "$HERE/uris.txt" | grep -v '^zip:' > "$OUT/filename.txt"
