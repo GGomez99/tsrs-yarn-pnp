@@ -961,6 +961,10 @@ fn try_get_module_name_as_pnp_package(
                 if dependency_locator.name == to_locator.name
                     && dependency_locator.reference == to_locator.reference
                 {
+                    // The name the importing package writes: for an alias the manifest records
+                    // it as [ident, [name, reference]], where the name on the left is what an
+                    // import must say and the name on the right is the package it points at, so the
+                    // dependency's ident is the specifier (as the reference assigns).
                     pnp_package_name = dependency.ident.clone();
                     break;
                 }
@@ -971,10 +975,10 @@ fn try_get_module_name_as_pnp_package(
             let to_info = pnp_api.get_package(to_locator);
             let package_root_absolute_path = pnp_api.get_package_location_absolute_path(to_info);
             parts = Some(NodeModulePathParts {
-                top_level_node_modules_index: 0,
-                top_level_package_name_index: 0,
+                top_level_node_modules_index: None,
+                top_level_package_name_index: None,
                 package_root_index: Some(package_root_absolute_path.len()),
-                file_name_index: path_obj.file_name.rfind('/').unwrap_or(0),
+                file_name_index: path_obj.file_name.rfind('/'),
             });
         }
     }
@@ -1042,7 +1046,8 @@ fn try_get_module_name_as_pnp_package(
 
     // If the module was found in @types, get the actual Node package name
     let mut node_modules_directory_name =
-        module_specifier[parts.top_level_package_name_index + 1..].to_string();
+        module_specifier[parts.top_level_package_name_index.map_or(0, |index| index + 1)..]
+            .to_string();
     if !pnp_package_name.is_empty() {
         let package_root_index = parts.package_root_index.unwrap_or(0);
         node_modules_directory_name =
@@ -1086,8 +1091,10 @@ fn try_get_module_name_as_node_module(
     // a bare specifier directly. An exported path is only usable if the importing
     // file can reach the package through node_modules, and packages under the
     // global typings cache are excluded.
-    let search_root_end =
-        parts.top_level_node_modules_index.max(tspath::get_root_length(&path_obj.file_name));
+    let search_root_end = parts
+        .top_level_node_modules_index
+        .unwrap_or(0)
+        .max(tspath::get_root_length(&path_obj.file_name));
     let search_root = &path_obj.file_name[..search_root_end];
     let compare_options = tspath::ComparePathsOptions {
         use_case_sensitive_file_names: case_sensitive,
@@ -1165,7 +1172,8 @@ fn try_get_module_name_as_node_module(
     }
 
     // If the module was found in @types, get the actual Node package name
-    let node_modules_directory_name = &module_specifier[parts.top_level_package_name_index + 1..];
+    let node_modules_directory_name = &module_specifier
+        [parts.top_level_package_name_index.map_or(0, |index| index + 1)..];
     tsrs_module::get_package_name_from_types_package_name(node_modules_directory_name)
 }
 
@@ -1214,7 +1222,7 @@ fn try_directory_with_package_json(
         // name in the package.json content via url/filepath dependency specifiers. We need to
         // use the actual directory name, so don't look at `packageJsonContent.name` here.
         let node_modules_directory_name =
-            &package_root_path[parts.top_level_package_name_index + 1..];
+            &package_root_path[parts.top_level_package_name_index.map_or(0, |index| index + 1)..];
         let package_name = if package_name_override.is_empty() {
             tsrs_module::get_package_name_from_types_package_name(node_modules_directory_name)
         } else {

@@ -274,10 +274,10 @@ fn test_try_get_module_name_from_exports_or_imports() {
 fn test_get_node_module_path_parts() {
     let parts =
         get_node_module_path_parts("/base/path/node_modules/@scope/pkg/sub/file.js").unwrap();
-    assert_eq!(parts.top_level_node_modules_index, 10);
-    assert_eq!(parts.top_level_package_name_index, 23);
+    assert_eq!(parts.top_level_node_modules_index, Some(10));
+    assert_eq!(parts.top_level_package_name_index, Some(23));
     assert_eq!(parts.package_root_index, Some(34));
-    assert_eq!(parts.file_name_index, 38);
+    assert_eq!(parts.file_name_index, Some(38));
     assert!(get_node_module_path_parts("/base/path/src/file.js").is_none());
     // A bare scope directory still parses (state Scope > NodeModules), as in Go.
     assert!(get_node_module_path_parts("/base/node_modules/@scope").is_some());
@@ -339,4 +339,28 @@ fn test_a_manifest_package_is_named_by_its_package_name() {
         true, /*forAutoImports*/
     );
     assert_eq!(specifiers, ["pkg"], "the manifest names the package the file belongs to");
+}
+#[test]
+fn test_an_aliased_manifest_package_is_named_by_the_alias() {
+    // The manifest records an alias as [ident, [name, reference]]: "pkg" is what an import in the
+    // importing package says, "other-name" is the package it points at. The specifier is the
+    // alias, because that is what the importing package declares.
+    const MANIFEST: &str = r#"{"dependencyTreeRoots": [{"name": "project", "reference": "workspace:."}], "enableTopLevelFallback": false, "fallbackPool": [], "fallbackExclusionList": [], "packageRegistryData": [["", [["", {"packageLocation": "./", "packageDependencies": [["pkg", ["other-name", "npm:1.0.0"]]], "linkType": "SOFT"}]]], ["other-name", [["npm:1.0.0", {"packageLocation": "./packages/other/", "packageDependencies": [], "linkType": "HARD"}]]]]}"#;
+    let manifest =
+        tsrs_pnp::manifestparser::parse_manifest_from_data(MANIFEST, "/project").unwrap();
+    let fs: Arc<dyn tsrs_vfs::FS> = Arc::new(tsrs_vfs::vfstest::from_map::<&str, &str>([], true));
+    let mut host = project_host();
+    host.pnp_api =
+        Some(Arc::new(PnpApi::from_manifest(manifest, fs, "/project/.pnp.cjs")));
+
+    let (specifiers, _) = get_module_specifiers_for_file_with_info(
+        test_source_file("/project/src/main.ts"),
+        "/project/packages/other/index.d.ts",
+        &CompilerOptions::default(),
+        &host,
+        &UserPreferences::default(),
+        ModuleSpecifierOptions::default(),
+        true, /*forAutoImports*/
+    );
+    assert_eq!(specifiers, ["pkg"], "the alias is what the importing package declares");
 }
