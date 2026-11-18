@@ -1406,7 +1406,9 @@ dependencies = [
  "tsrs_ast",
  "tsrs_core",
  "tsrs_diagnostics",
+ "tsrs_pnp",
  "tsrs_vfs",
+ "zip",
 ]
 
 [[package]]
