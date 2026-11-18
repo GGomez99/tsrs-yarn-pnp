@@ -25,12 +25,17 @@ impl<F: FS> PnpVfs<F> {
     }
 
     fn load_archive(&self, path: &str) -> Option<Arc<ZipArchiveData>> {
+        let stamp = archive_stamp(&self.fs, path);
         let mut cache = self.zip_cache.lock().unwrap();
-        if let Some(archive) = cache.get(path) {
+        if let Some(archive) = cache.get(path)
+            && archive.stamp == stamp
+        {
             return Some(Arc::clone(archive));
         }
 
-        let archive = Arc::new(ZipArchiveData::new(self.fs.read_file_bytes(path)?)?);
+        // An archive whose size or modification time moved is read again, so a manifest that was
+        // refreshed onto a new install never keeps answering from the readers of the old one.
+        let archive = Arc::new(ZipArchiveData::new(self.fs.read_file_bytes(path)?, stamp)?);
         cache.insert(path.to_string(), Arc::clone(&archive));
         Some(archive)
     }
@@ -194,8 +199,16 @@ struct ZipEntry {
     mode: FileMode,
 }
 
+/// Size and modification time of an archive as it stands on the file system.
+type ArchiveStamp = Option<(i64, Option<SystemTime>)>;
+
+fn archive_stamp(fs: &dyn FS, path: &str) -> ArchiveStamp {
+    fs.stat(path).map(|info| (info.size, info.mod_time))
+}
+
 struct ZipArchiveData {
     bytes: Arc<[u8]>,
+    stamp: ArchiveStamp,
     files: FxHashMap<String, ZipEntry>,
     directories: FxHashMap<String, FileMode>,
     accessible_entries: FxHashMap<String, Entries>,
@@ -206,7 +219,7 @@ impl ZipArchiveData {
         clippy::iter_over_hash_type,
         reason = "Archive entries are sorted before they are returned, so hash iteration order is not observable."
     )]
-    fn new(bytes: Vec<u8>) -> Option<Self> {
+    fn new(bytes: Vec<u8>, stamp: ArchiveStamp) -> Option<Self> {
         let bytes: Arc<[u8]> = bytes.into();
         let mut zip = ZipArchive::new(Cursor::new(Arc::clone(&bytes))).ok()?;
         let repeated_names = repeated_central_directory_names(&bytes, zip.central_directory_start());
@@ -285,7 +298,7 @@ impl ZipArchiveData {
             entries.symlinks = Some(FxHashSet::default());
         }
 
-        Some(Self { bytes, files, directories, accessible_entries })
+        Some(Self { bytes, stamp, files, directories, accessible_entries })
     }
 
     fn file_exists(&self, path: &str) -> bool {

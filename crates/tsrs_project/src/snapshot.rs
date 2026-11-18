@@ -677,6 +677,18 @@ impl Snapshot {
             custom_config_file_name.clone_from(&new_config.custom_config_file_name);
         }
 
+        // A total invalidation (a replaced file system, or returning to the session host) re-reads
+        // the manifest, so a new snapshot never resolves to the locations an edited manifest moved.
+        let mut pnp_api = store.pnp_api.clone();
+        if let Some(pnp_api_value) = &pnp_api
+            && change.file_changes.invalidate_all
+        {
+            match pnp_api_value.refreshed() {
+                Ok(refreshed) => pnp_api = Some(Arc::new(refreshed)),
+                Err(error) => logger.logf(format_args!("Failed to refresh PnP manifest: {error}")),
+            }
+        }
+
         let new_snapshot_id = store.next_snapshot_id();
         let project_collection_builder = new_project_collection_builder(
             ctx,
@@ -695,7 +707,7 @@ impl Snapshot {
             Arc::clone(&store.content_mapped_parse_cache),
             Arc::clone(&store.extended_config_cache),
             store.content_mapper_host.clone(),
-            store.pnp_api.clone(),
+            pnp_api,
             client,
         );
 

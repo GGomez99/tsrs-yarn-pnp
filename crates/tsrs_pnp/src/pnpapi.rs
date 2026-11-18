@@ -75,14 +75,25 @@ impl PnpApi {
     }
 
     /// Re-reads the manifest, from the manifest's own directory when it is already known and from
-    /// the closest manifest above the URL otherwise. Go returns a new API and updates the receiver
-    /// at the same time; updating in place leaves the same observable state.
-    pub fn refresh_manifest(&mut self) -> Result<(), String> {
+    /// the closest manifest above the URL otherwise, and returns the API serving it. Go's
+    /// `RefreshManifest` returns the new API and updates the receiver at the same time.
+    pub fn refreshed(&self) -> Result<PnpApi, String> {
         let manifest = match &self.manifest {
             Some(current) => parse_manifest_from_path(self.fs.as_ref(), &current.dir_path)?,
             None => self.find_closest_pnp_manifest()?,
         };
-        self.manifest = Some(manifest);
+        Ok(PnpApi {
+            fs: Arc::clone(&self.fs),
+            url: self.url.clone(),
+            manifest: Some(manifest),
+        })
+    }
+
+    /// `refreshed`, updating the receiver in place. The manifest the receiver served is kept when
+    /// the new one cannot be read.
+    pub fn refresh_manifest(&mut self) -> Result<(), String> {
+        let refreshed = self.refreshed()?;
+        self.manifest = refreshed.manifest;
         Ok(())
     }
 

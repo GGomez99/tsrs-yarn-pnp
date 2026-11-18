@@ -451,6 +451,19 @@ fn refresh_manifest_rereads_the_loader_script() {
         "the API must serve the manifest it last read"
     );
 
+    // The refresh the project snapshots perform keeps the original API on the manifest it had and
+    // hands the callers the new one.
+    let refreshed = api.refreshed().unwrap();
+    assert_eq!(
+        refreshed.resolve_to_unqualified("pkg", &file).unwrap(),
+        format!("{project}/second")
+    );
+    assert_eq!(
+        api.resolve_to_unqualified("pkg", &file).unwrap(),
+        format!("{project}/first"),
+        "refreshed must not change the receiver"
+    );
+
     api.refresh_manifest().unwrap();
     assert_eq!(api.resolve_to_unqualified("pkg", &file).unwrap(), format!("{project}/second"));
 

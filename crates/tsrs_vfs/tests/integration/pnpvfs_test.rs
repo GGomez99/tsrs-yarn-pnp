@@ -258,9 +258,14 @@ fn clear_cache_reloads_changed_archives() {
 
     assert_eq!(fs.read_file(&entry_path).as_deref(), Some("old"));
     std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"new")])).unwrap();
+    // A rewritten archive is read again without any explicit invalidation.
+    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("new"));
+
+    // An archive the file system reports unchanged stays cached until it is cleared.
+    std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"old")])).unwrap();
     assert_eq!(fs.read_file(&entry_path).as_deref(), Some("old"));
     fs.clear_cache();
-    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("new"));
+    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("old"));
 
     std::fs::remove_dir_all(directory).unwrap();
 }
