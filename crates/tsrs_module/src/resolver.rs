@@ -1866,8 +1866,11 @@ impl<'r> ResolutionState<'r> {
             }
         };
         if !package_directory.is_empty() {
-            return self.load_module_from_specific_node_modules_directory(
+            let candidate =
+                tspath::normalize_path(&tspath::combine_paths(&package_directory, &[rest]));
+            return self.load_module_from_specific_node_modules_directory_impl(
                 ext,
+                &candidate,
                 rest,
                 &package_directory,
             );
@@ -1912,6 +1915,30 @@ impl<'r> ResolutionState<'r> {
             }
             return continue_searching();
         }
+
+        self.load_module_from_specific_node_modules_directory_impl(
+            ext,
+            &candidate,
+            &rest,
+            &package_directory,
+        )
+    }
+
+    /// Go `loadModuleFromSpecificNodeModulesDirectoryImpl`: the caller supplies the candidate, the
+    /// module's path relative to the package root, and the package directory the resolution started
+    /// from. Plug'n'Play passes the directory its manifest points at rather than deriving one from
+    /// the specifier, which is what lets a package subpath resolve through the `exports` map.
+    fn load_module_from_specific_node_modules_directory_impl(
+        &mut self,
+        ext: Extensions,
+        candidate: &str,
+        rest: &str,
+        package_directory: &str,
+    ) -> Option<Resolved> {
+        let candidate = candidate.to_string();
+        let rest = rest.to_string();
+        let package_directory = package_directory.to_string();
+        let candidate_directory = dynamic_directory_candidate(&candidate);
 
         let mut root_package_info: Option<P<InfoCacheEntry>> = None;
         // First look for a nested package.json, as in `node_modules/foo/bar/package.json`
