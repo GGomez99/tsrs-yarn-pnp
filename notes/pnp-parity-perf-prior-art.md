@@ -147,3 +147,17 @@ large workload: a file list spanning many packages, or a project whose own file 
 than more repetitions of a small one. The harness can take that with an argument shape of its own;
 what it cannot do is pass several `-p` projects, because both compilers take one project per
 invocation.
+
+
+## A parity defect the measurement surfaced
+
+While measuring, one small package's own project (`-p <package>` from the repository root) came out
+differently in the two arms: this build reports a single TS2322 — a value of type `string | null`
+assigned to a property typed as a union of two string literals and null — and the reference reports
+none at all (exit 2 against exit 0). The same extra diagnostic appears in the larger workload over
+1500 files, where both arms agree on every other diagnostic exactly (the same counts of TS2304,
+TS2305, TS2339 and the rest).
+
+It is filed as a board task of its own rather than fixed here, because it belongs to the checker
+rather than to the daemon, file-set and performance work this note covers, and because a fix needs
+the same reference-first treatment as the other parity cases.

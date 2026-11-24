@@ -43,7 +43,13 @@ const identity = (path) => ({
 
 const measure = (binary) => new Promise((done) => {
     const started = process.hrtime.bigint();
-    const child = spawn(binary, ["--noEmit", "-p", target], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+    // A target that names a file list (@path) is compiled as those files, without a project, so a
+    // workload can span packages — something a single project argument cannot express, since both
+    // compilers take one project per invocation.
+    const argv = target.startsWith("@")
+        ? ["--noEmit", "--ignoreConfig", ...readFileSync(target.slice(1), "utf8").split("\n").filter(Boolean)]
+        : ["--noEmit", "-p", target];
+    const child = spawn(binary, argv, { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
     let peakKib = 0;
     let stdout = "";
     let stderr = "";
