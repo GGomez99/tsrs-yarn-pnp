@@ -96,7 +96,7 @@ labels every counter it prints; the measurement belongs on a host where the refe
 Two findings, one measurement. The measurement (target: a 165-file package of the private monorepo;
 three alternations, one arm at a time, release against release, peak RSS sampled every 25 ms):
 
-Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall (median) | peak RSS (median) | runs | diagnostics |
 | --- | --- | --- | --- | --- |
@@ -121,7 +121,7 @@ that spawns from there is exactly what the daemon work depends on.
 
 A second target confirms the shape (a 220-file package, the same method and the same arms):
 
-Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
@@ -137,7 +137,7 @@ up.
 
 A third run took the repository root's own project (`--target tsconfig.json`) with one alternation:
 
-Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall | peak RSS | exit |
 | --- | --- | --- | --- |
@@ -189,7 +189,7 @@ discrepancy in what the two arms typecheck is exactly the library text they read
 A file-list workload of 504 files from three mostly library-level packages, two alternations, both
 arms reporting **identical diagnostics** (2,764 errors each, from compiling without a project):
 
-Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
@@ -291,3 +291,52 @@ of the two counters on this machine. The diagnostics differ by the explained lib
 HighlightRegistry case, filed), so these timings carry that caveat; nothing is proposed as a
 performance change, but the memory picture across six rounds on a 2,536-file workload — about 45%
 less peak RSS for this build — is now the best-supported number the harness has produced.
+
+## Control and fixed-cost isolation (round 3)
+
+Corrections first. The tables above measured the reference binary with digest 37e415ac… (version
+7.1.0-dev), which the harness printed on every run. An earlier edit labelled them with a1037855…,
+the binary of a different, refuted comparison; that label was wrong and is fixed above. Second,
+instructions retired *are* available on this machine: macOS `/usr/bin/time -l` reports
+`instructions retired` and `peak memory footprint` along with the kernel’s exact maximum resident
+set size. The earlier kills under that wrapper were the SDK-path anomaly
+(notes/lsp-daemon-readiness.md), not the wrapper, and they do not happen to copies outside that
+directory. The numbers below are exact kernel values, not samples.
+
+### Control: a non-PnP project of similar size
+
+The upstream compiler at the pinned `ts-ref` commit (Go, built from the read-only checkout to
+/tmp, sha256 prefix shown by `shasum`), against this build’s release binary. The target is a
+117-source-file package from a public checkout with a real `node_modules` tree, type-checked
+through a wrapper config in /tmp that extends the package config with `composite` and
+`incremental` off, so both arms check everything. That is 305 program files and 98,186 lines,
+with identical diagnostics in all ten runs (107 each). One warm-up per arm, then five
+alternations:
+
+| round | upstream Go wall / peak RSS (exact) | tsrs wall / peak RSS (exact) |
+| --- | --- | --- |
+| 1 | 0.15 s / 150 MiB | 0.06 s / 79 MiB |
+| 2 | 0.15 s / 151 MiB | 0.06 s / 79 MiB |
+| 3 | 0.16 s / 155 MiB | 0.06 s / 79 MiB |
+| 4 | 0.15 s / 150 MiB | 0.08 s / 79 MiB |
+| 5 | 0.15 s / 158 MiB | 0.06 s / 79 MiB |
+
+So without PnP this build is about 2.5× faster and about half the peak memory on a
+package-sized program. The general engine is not the source of the PnP-target gap: **the gap
+appears only with PnP, so it is ours to fix.**
+
+### The fixed cost of finding the manifest
+
+One empty source file, `--noEmit --ignoreConfig`, run from /tmp (no manifest) and from the
+monorepo root (the 39 MB `.pnp.cjs` is found and loaded, and nothing else is resolved). One
+warm-up, then one measured run each:
+
+| arm | no manifest | manifest loaded | cost of the manifest |
+| --- | --- | --- | --- |
+| tsrs | 0.06 s, 47 MiB, 0.79 G instructions | 0.43 s, 309 MiB, 6.52 G instructions | +0.37 s, +262 MiB, +5.7 G |
+| reference (Go, PnP) | 0.40 s, 97 MiB, 2.82 G instructions | 0.35 s, 182 MiB, 5.34 G instructions | +85 MiB, +2.5 G |
+
+This is the fixed per-run cost the small targets showed: the manifest costs this build about three
+times the memory and more than twice the instructions it costs the reference. It accounts for
+most of the package-sized gap (for example the 220-file package’s 400 against 249 MiB) and for
+the tiny root project’s 412 against 212 MiB. The manifest load is the first thing to profile.
