@@ -50,3 +50,34 @@ the no-argument invocation terminate the way the reference does.
   version configuration to point at it; nothing here changes the client's tooling.
 - The daemon keeps a socket and reuses a running daemon between invocations, so an arm is only
   exercised after the daemon is reset and any leftover daemon (and its child) has exited.
+
+
+## Status: what the daemon path does after the empty command line returns
+
+Measured in the same checkout with this build installed as the binary the tooling resolves:
+
+- Its launcher validates the resolved binary's version report: a binary that reports a different
+  version never gets as far as an LSP session (the child is torn down and the daemon reports it
+  closing). Answering `--version` the way the expected build does lets the session start.
+- With that gate passed, the daemon's log shows the startup probe succeeding —
+  `Starting tsgo LSP server...` then `Daemon ready on ...sock` — so the empty command line is no
+  longer the blocker.
+- The session then dies from a panic in this build:
+  `thread 'lsp-dispatch' panicked at crates/tsrs_compiler/src/projectreferencedtsfakinghost.rs:113:9:
+  should not be called by resolver`, after which the daemon reports the child closing.
+- That panic is faithful to the reference, which panics with the same text at the same method
+  (`projectreferencedtsfakinghost.go:112-113`, `GetAccessibleEntries`). The divergence is therefore
+  that this build's dispatch *reaches* the method during the daemon's run.
+
+Replays of the daemon's traffic against this build, to reproduce it without the tooling:
+
+| replay | outcome |
+| --- | --- |
+| initialize, initialized, one document opened, diagnostic requested | no panic; no diagnostic reply within 60 s |
+| the above plus `workspace/didChangeConfiguration`, a `workspace/configuration` answer, a second document and `$/cancelRequest` | no panic; no diagnostic reply within 90 s |
+
+So the trigger is not the configuration handshake, a second document or a cancellation on its own.
+The remaining difference from the daemon's real run is the file set it typechecks — the target's
+dependents rather than two files from one package. The next step is to log the daemon's own
+`textDocument/didOpen` URIs with the same byte-logging shim and replay exactly those. That no
+replay received a diagnostic reply is either a slow project load or a hang, and is undiagnosed.
