@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 // A manifest that puts an @types package in the project, the way an install without a
 // node_modules tree does, so the automatic type directives have a type root to read.
