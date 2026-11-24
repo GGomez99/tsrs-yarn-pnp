@@ -194,3 +194,19 @@ The earlier 1500-file run pointed the same way but could not be used, because it
 — and the difference was the library text each arm reads, not the work. Two readings is not a curve:
 this is a preliminary point, and the rule stands that nothing is proposed as a performance change
 until more targets are measured and the shape (start-up versus work) is understood.
+
+
+## Five alternations on the same workload: the reference is bimodal, so the medians are not comparable
+
+The same 504-file workload with five alternations (diagnostics identical on all ten runs, 2,764
+each) produced this pair of medians — reference 2.48 s and 368 MiB, this build 1.01 s and 393 MiB —
+but the individual runs say the medians should not be read as they stand: the reference's wall times
+split into two clusters, about 2.5 s in some rounds and about 0.7 s in others, while this build's
+stayed between 0.6 s and 1.1 s. A median over a bimodal sample describes neither mode.
+
+So the previous section's "about twice as fast" is withdrawn: what the data supports is that this
+build's wall time is steady on this workload and the reference's is not, and that no ratio should be
+quoted until the modes are explained — most likely a first-run effect in the reference (its own
+library files being read, or its internal caches warming), which a warm-up run before measuring would
+separate from the measured rounds. That warm-up is the next change to the harness, and until it is
+there the honest reading of every timing above is "one of two modes".
