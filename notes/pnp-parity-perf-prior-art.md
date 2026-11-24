@@ -431,3 +431,36 @@ peak also down about 35 MiB, since each re-parse allocated its own transient dir
 moves little; the runs are parallel, and the removed work was spread across threads. Behavior: the
 four PnP cases pass 4/4 in every baseline group, tsrs_pnp (14), tsrs_vfs (101), tsrs_module (40)
 and tsrs_project (150) pass, and `tools/regressions.sh` passes 57 with none failing.
+### Where the three changes leave the comparison
+
+`bench/parity.mjs` now reads exact peak RSS and instructions retired from `/usr/bin/time -l` on
+macOS (sampling remains for other platforms and behind `--sample`). Reference arm 37e415ac…, tsrs
+arm this build’s release profile with changes 1–3, warm-up plus three alternations, exact numbers:
+
+| target | reference rounds: wall / peak / instructions | tsrs rounds: wall / peak / instructions |
+| --- | --- | --- |
+| one small package | 0.28, 0.28, 0.27 s / 200, 194, 196 MiB / 5.59, 5.49, 5.59 G | 0.25, 0.25, 0.26 s / 230, 233, 234 MiB / 3.81, 3.81, 3.80 G |
+| root project | 0.32, 0.33, 0.34 s / 249, 249, 249 MiB / 7.54, 7.58, 7.80 G | 0.30, 0.31, 0.31 s / 273, 272, 273 MiB / 4.67, 4.68, 4.68 G |
+| 165-file package | 0.40, 0.39, 0.35 s / 286, 291, 232 MiB / 8.55, 8.71, 7.45 G | 0.30, 0.33, 0.30 s / 275, 274, 273 MiB / 4.87, 4.96, 4.86 G |
+| 220-file package | 0.37, 0.37, 0.35 s / 273, 274, 232 MiB / 8.46, 8.27, 7.38 G | 0.31, 0.31, 0.30 s / 267, 269, 269 MiB / 4.81, 4.97, 4.83 G |
+| 2,536-file workload | 2.86, 2.74, 2.55 s / 1835, 1720, 1709 MiB / 83.9, 86.9, 88.0 G | 1.43, 1.31, 1.23 s / 844, 846, 851 MiB / 29.9, 29.8, 30.2 G |
+
+Diagnostics matched on every package target. On the large workload the arms differ by the three
+diagnostics explained above (the bundled DOM library’s `HighlightRegistry`), which is library text,
+not resolution, so its row carries that caveat. Against the reference, this build is now faster on
+the wall on every target and retires 30–65% fewer instructions. Peak memory is at parity on the
+packages (the reference’s own rounds range over 50 MiB there), about 10% above it on the root
+project and the smallest package (+24 and +35 MiB), and about half on the large workload. Before
+these changes, on the same targets, this build was 1.2–1.5× slower and 1.4–1.5× heavier;
+the non-PnP control showed that gap was the PnP path, and the profile showed it was the manifest
+load first and archive reads second.
+
+### Identified and not landed
+
+- `--build` reads the manifest twice too, once for its config host and once in the build
+  orchestrator (`build/orchestrator.rs`). The fix would be change 1’s, but a measurement needs a
+  `--build` run, which writes outputs into the private checkout, and that checkout is not to be
+  modified. It stays unlanded until it can be measured on a disposable copy.
+- What remains of the small targets’ extra peak is the generic JSON tree itself, built once (the
+  reference builds the same shape). Going below it would mean deserializing straight into the
+  typed registry, which changes the reader’s shape away from the reference’s; it is not attempted.

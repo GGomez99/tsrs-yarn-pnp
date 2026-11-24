@@ -3,19 +3,17 @@
 //
 //   node bench/parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations 3] [--sample-ms 25]
 //
-// Runs the arms one at a time, alternating which goes first, and measures wall time plus peak
-// resident set size by sampling the running process. Nothing is wrapped around the compiler: an
-// earlier version measured through the system's time(1) and the reference arm was killed by the
-// system on every attempt, which is a property of the wrapper and the machine rather than of either
-// compiler. Sampling needs no wrapper, and it is the same instrument for both arms.
+// Runs the arms one at a time, alternating which goes first, after one unmeasured warm-up per arm.
 //
-// The counters are wall time and peak RSS. Instructions retired are not available on this platform,
-// and the note that surveys the prior art says why; no comparison here implies otherwise. Peak RSS
-// from sampling can miss a spike shorter than the sampling interval, so the interval is a knob and
-// the number is labelled as sampled.
+// On macOS each run goes through /usr/bin/time -l, which reports the kernel's exact maximum
+// resident set size and the instructions the process retired. (The kills once blamed on that
+// wrapper were the private checkout's SDK-directory anomaly, notes/lsp-daemon-readiness.md; copies
+// of the same binaries run under it elsewhere.) Elsewhere, or with --sample, the harness samples the
+// running process's RSS instead, which can miss a spike shorter than the interval; every peak it
+// prints says which of the two it is.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,6 +28,7 @@ const root = option("root");
 const target = option("target");
 const alternations = Number(option("alternations", "3"));
 const sampleMs = Number(option("sample-ms", "25"));
+const exact = !args.includes("--sample") && process.platform === "darwin" && existsSync("/usr/bin/time");
 if (!go || !rust || !root || !target) {
     console.error("usage: parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations N] [--sample-ms N]");
     process.exit(2);
@@ -50,11 +49,13 @@ const measure = (binary) => new Promise((done) => {
     const argv = target.startsWith("@")
         ? ["--noEmit", "--ignoreConfig", ...readFileSync(target.slice(1), "utf8").split("\n").filter(Boolean)]
         : ["--noEmit", "-p", target];
-    const child = spawn(binary, argv, { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+    const child = exact
+        ? spawn("/usr/bin/time", ["-l", binary, ...argv], { cwd: root, stdio: ["ignore", "pipe", "pipe"] })
+        : spawn(binary, argv, { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
     let peakKib = 0;
     let stdout = "";
     let stderr = "";
-    const sampler = setInterval(() => {
+    const sampler = exact ? null : setInterval(() => {
         const sample = spawnSync("ps", ["-o", "rss=", "-p", String(child.pid)], { encoding: "utf8" });
         const kib = Number(sample.stdout?.trim() ?? "0");
         if (Number.isFinite(kib) && kib > peakKib) {
@@ -64,13 +65,20 @@ const measure = (binary) => new Promise((done) => {
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.on("close", (code, signal) => {
-        clearInterval(sampler);
+        if (sampler) {
+            clearInterval(sampler);
+        }
+        const counter = (name) => {
+            const match = new RegExp("(\\d+)\\s+" + name).exec(stderr);
+            return match ? Number(match[1]) : NaN;
+        };
         done({
             wallSeconds: Number(process.hrtime.bigint() - started) / 1e9,
-            peakMiB: peakKib / 1024,
+            peakMiB: exact ? counter("maximum resident set size") / 1048576 : peakKib / 1024,
+            instructions: exact ? counter("instructions retired") : NaN,
             status: code,
             signal,
-            killed: signal !== null,
+            killed: signal !== null || stderr.includes("terminated abnormally"),
             diagnostics: stdout.split("\n").filter((line) => line.includes("error TS")).length,
             stderrTail: stderr.trim().split("\n").slice(-2).join(" | ").slice(0, 200),
         });
@@ -88,7 +96,10 @@ if (arms[0].identity.digest === arms[1].identity.digest) {
 for (const arm of arms) {
     console.log(arm.label + ": " + arm.identity.name + " sha256:" + arm.identity.digest + " " + arm.identity.version);
 }
-console.log("target: " + target + " in " + root + ", " + alternations + " alternations, one arm at a time, RSS sampled every " + sampleMs + "ms\n");
+const peakLabel = exact ? "(exact)" : "(sampled)";
+const instructions = (run) => (Number.isNaN(run.instructions) ? "" : " instr " + (run.instructions / 1e9).toFixed(2) + "G");
+console.log("target: " + target + " in " + root + ", " + alternations + " alternations, one arm at a time, " +
+    (exact ? "peak RSS and instructions from /usr/bin/time -l" : "RSS sampled every " + sampleMs + "ms") + "\n");
 
 const results = { reference: [], tsrs: [] };
 // One unmeasured warm-up per arm, so a first-run effect (cold caches in either compiler) lands in
@@ -101,7 +112,7 @@ for (const arm of arms) {
         (warm.killed
             ? " KILLED by the system, no number to report"
             : " wall " + warm.wallSeconds.toFixed(2) + "s" +
-              " peak " + warm.peakMiB.toFixed(0) + " MiB (not counted)"),
+              " peak " + warm.peakMiB.toFixed(0) + " MiB " + peakLabel + instructions(warm) + " (not counted)"),
     );
 }
 console.log("");
@@ -115,7 +126,7 @@ for (let round = 0; round < alternations; round++) {
             (result.killed
                 ? " KILLED by the system (signal " + result.signal + ") after " + result.wallSeconds.toFixed(2) + "s, no number to report"
                 : " wall " + result.wallSeconds.toFixed(2) + "s" +
-                  " peak " + result.peakMiB.toFixed(0) + " MiB (sampled)" +
+                  " peak " + result.peakMiB.toFixed(0) + " MiB " + peakLabel + instructions(result) +
                   " exit " + result.status +
                   " errors " + result.diagnostics),
         );
@@ -133,7 +144,8 @@ for (const arm of arms) {
     console.log(
         "  " + arm.label.padEnd(9) +
         " wall " + median(runs.map((run) => run.wallSeconds)).toFixed(2) + "s" +
-        " peak " + median(runs.map((run) => run.peakMiB)).toFixed(0) + " MiB (sampled)" +
+        " peak " + median(runs.map((run) => run.peakMiB)).toFixed(0) + " MiB " + peakLabel +
+        (exact ? " instr " + (median(runs.map((run) => run.instructions)) / 1e9).toFixed(2) + "G" : "") +
         " runs " + runs.length + "/" + results[arm.label].length,
     );
 }
@@ -150,4 +162,6 @@ if (counts[0] === counts[1]) {
         }
     }
 }
-console.log("counters: wall time and sampled peak RSS only; instructions retired are not available on this platform");
+console.log(exact
+    ? "counters: wall time, exact peak RSS and instructions retired (/usr/bin/time -l)"
+    : "counters: wall time and sampled peak RSS; run on macOS without --sample for exact peak RSS and instructions retired");
