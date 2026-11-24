@@ -228,19 +228,19 @@ between 0.7 s and 2.5 s — so the earlier five-alternation medians were indeed 
 a property of either compiler. What the protocol shows, per round (all runs completed, identical
 diagnostics in all ten):
 
-- reference: 0.66, 0.67, 0.78, 0.74, 0.66 s — median 0.74 s, peak 358 MiB
-- tsrs: 0.62, 0.59, 0.62, 0.61, 0.80 s — median 0.62 s, peak 394 MiB
+- reference: 0.66, 0.67, 0.78, 0.74, 0.66 s — median 0.74 s, peak 358 MiB (sampled)
+- tsrs: 0.62, 0.59, 0.62, 0.61, 0.80 s — median 0.62 s, peak 394 MiB (sampled)
 
 On this 504-file workload, wall time is a wash (0.62 s against 0.74 s, both far inside run-to-run
-spread on this machine) and peak RSS is 394 MiB against 358 MiB, about a tenth more for this build.
+spread on this machine) and peak RSS is 394 MiB against 358 MiB (both sampled), about a tenth more for this build.
 That is the first stable number the harness has produced, and it is per-round above so the spread is
 visible rather than hidden behind a median.
 
 The package-sized target (220 files, five alternations with the same protocol) keeps its earlier
 shape, cleanly this time:
 
-- reference: median 0.44 s, peak 249 MiB (rounds 0.35–0.46 s)
-- tsrs: median 0.61 s, peak 400 MiB (rounds 0.55–0.61 s)
+- reference: median 0.44 s, peak 249 MiB (sampled; rounds 0.35–0.46 s)
+- tsrs: median 0.61 s, peak 400 MiB (sampled; rounds 0.55–0.61 s)
 
 So at small sizes this build is slower and larger on both counts; at the 504-file size the wall is a
 wash and the memory difference is about a tenth. No performance change is proposed from this: the
