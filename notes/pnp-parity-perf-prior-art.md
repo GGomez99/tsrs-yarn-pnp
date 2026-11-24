@@ -406,3 +406,28 @@ shape: the change shrinks a transient of the load, and only on small targets doe
 the peak. Behavior: the four PnP cases pass 4/4 in every baseline group, tsrs_pnp (14), tsrs_vfs
 (101), tsrs_module (40, plus one test that was already ignored) and tsrs_project (150) pass, and
 `tools/regressions.sh` passes 57 with none failing.
+### Change 3: parse each archive’s central directory once
+
+Every file read out of an archive rebuilt the `zip` crate’s archive, walking the whole central
+directory again to find one entry, even though the overlay had already parsed it to build its
+index. The overlay now keeps the parsed archive and clones it per read; a clone shares the parse
+(`zip` 2.6 keeps it behind an `Arc`). Before is change 2’s release build, after is this one:
+
+| target | round | before: wall / peak RSS / instructions | after: wall / peak RSS / instructions |
+| --- | --- | --- | --- |
+| root project | 1 | 0.31 s / 308 MiB / 5.57 G | 0.29 s / 272 MiB / 4.65 G |
+| | 2 | 0.30 s / 316 MiB / 5.57 G | 0.29 s / 271 MiB / 4.65 G |
+| | 3 | 0.30 s / 296 MiB / 5.56 G | 0.29 s / 272 MiB / 4.66 G |
+| 220-file package | 1 | 0.31 s / 279 MiB / 5.56 G | 0.32 s / 269 MiB / 4.97 G |
+| | 2 | 0.30 s / 277 MiB / 5.53 G | 0.30 s / 270 MiB / 4.96 G |
+| | 3 | 0.30 s / 277 MiB / 5.54 G | 0.32 s / 269 MiB / 4.97 G |
+| 2,536-file workload | 1 | 1.35 s / 843 MiB / 32.61 G | 1.29 s / 834 MiB / 29.76 G |
+| | 2 | 1.34 s / 817 MiB / 32.58 G | 1.33 s / 829 MiB / 29.78 G |
+| | 3 | 1.34 s / 843 MiB / 32.61 G | 1.34 s / 842 MiB / 29.82 G |
+
+Diagnostics were identical in every round. The change helps every target: 0.6–0.9 G fewer
+instructions on the small ones and 2.8 G (about 9%) on the large one, with the root project’s
+peak also down about 35 MiB, since each re-parse allocated its own transient directory. Wall time
+moves little; the runs are parallel, and the removed work was spread across threads. Behavior: the
+four PnP cases pass 4/4 in every baseline group, tsrs_pnp (14), tsrs_vfs (101), tsrs_module (40)
+and tsrs_project (150) pass, and `tools/regressions.sh` passes 57 with none failing.

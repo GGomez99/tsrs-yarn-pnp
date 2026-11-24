@@ -207,7 +207,9 @@ fn archive_stamp(fs: &dyn FS, path: &str) -> ArchiveStamp {
 }
 
 struct ZipArchiveData {
-    bytes: Arc<[u8]>,
+    /// The archive with its central directory already parsed. A clone shares that parse, so a read
+    /// does not walk the whole directory again to find one entry.
+    archive: ZipArchive<Cursor<Arc<[u8]>>>,
     stamp: ArchiveStamp,
     files: FxHashMap<String, ZipEntry>,
     directories: FxHashMap<String, FileMode>,
@@ -298,7 +300,7 @@ impl ZipArchiveData {
             entries.symlinks = Some(FxHashSet::default());
         }
 
-        Some(Self { bytes, stamp, files, directories, accessible_entries })
+        Some(Self { archive: zip, stamp, files, directories, accessible_entries })
     }
 
     fn file_exists(&self, path: &str) -> bool {
@@ -311,7 +313,7 @@ impl ZipArchiveData {
 
     fn read_file(&self, path: &str) -> Option<Vec<u8>> {
         let entry = self.files.get(path)?;
-        let mut zip = ZipArchive::new(Cursor::new(Arc::clone(&self.bytes))).ok()?;
+        let mut zip = self.archive.clone();
         let mut file = zip.by_index(entry.index).ok()?;
         let mut bytes = Vec::with_capacity(entry.size.clamp(0, 1 << 20) as usize);
         file.read_to_end(&mut bytes).ok()?;
