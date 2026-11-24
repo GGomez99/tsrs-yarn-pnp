@@ -129,3 +129,21 @@ smaller of the two by roughly a fifth to a half on the wall and about half on pe
 consistent first picture rather than a single reading — and, because these targets are package-sized,
 it says nothing yet about a whole-project or multi-package run, which the next measurement should take
 up.
+
+
+A third run took the repository root's own project (`--target tsconfig.json`) with one alternation:
+
+| arm | wall | peak RSS | exit |
+| --- | --- | --- | --- |
+| reference build | 0.70 s | 212 MiB | 0 |
+| tsrs, release profile | 0.54 s | 412 MiB | 0 |
+
+Same diagnostics again, but the numbers say something about the method rather than about the two
+compilers: the root project is small enough that both arms finish in well under a second, so at this
+size the comparison is dominated by start-up and the wall time can tip either way (here tsrs is the
+quicker and still the larger in memory). Package-sized targets land in the same regime — a few
+hundred milliseconds, a few hundred mebibytes — which is why the next measurement needs a genuinely
+large workload: a file list spanning many packages, or a project whose own file set is large, rather
+than more repetitions of a small one. The harness can take that with an argument shape of its own;
+what it cannot do is pass several `-p` projects, because both compilers take one project per
+invocation.
