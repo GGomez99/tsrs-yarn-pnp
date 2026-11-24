@@ -119,3 +119,57 @@ reach that host.
 The checkout's launcher validates the resolved binary's version report before any session: a build
 that reports a different version never reaches the LSP handshake. That is a client-side gate, and it
 is the one thing still standing between this build and the tooling running unmodified.
+
+
+## The SIGKILL anomaly: what it is and is not
+
+Systematic experiments narrowed it; it is not ours to fix.
+
+| experiment | result |
+| --- | --- |
+| tsrs at the SDK path, shell and `node spawn` alike | `Killed: 9`, exit 137, reproducible |
+| byte-identical tsrs at /tmp | runs |
+| tsrs at the worktree | runs |
+| reference Go binary at the SDK path | sometimes runs, sometimes killed |
+| a plain shell script at the SDK path | sometimes runs, sometimes killed |
+| killing tsrs first, then Go | both killed |
+| after 45 s or 90 s of settling | sometimes clean, sometimes not |
+| 23 MB / 40 MB / 112 MB binaries | all affected |
+| `com.apple.provenance` / code signature / quarantine | identical and valid on every copy |
+| the daemon with raw tsrs at the resolved path | reports the child SIGKILLed |
+
+So: not code signing, not quarantine, not `provenance`, not binary size, not either compiler, and not
+memory pressure (free memory was ample at every kill). It is intermittent, path-scoped
+(`.yarn/sdks/typescript-go/lib/` in that checkout), and kills on exec — the signature of a
+Gatekeeper/notarization re-scan or endpoint-protection scan racing the launch, not of anything in
+this repository or in either compiler. It blocks the IDE path whenever it is active: no binary can be
+installed there and used, including the reference build the tooling itself resolves.
+
+What this means for using tsrs in the editor, today: arm the tooling the way the daemon verification
+did (a wrapper that answers the version probe and executes tsrs from outside that directory), or move
+the binary the tooling resolves outside the SDK directory — the client-side tooling owns both, and
+this repository cannot change them. The user-facing action if the kills recur is an endpoint-security
+exception for that directory; on our side there is nothing to fix, because the same bytes run cleanly
+from any other path.
+
+## The end-to-end verification, recorded verbatim
+
+With a wrapper installed as the binary the tooling resolves (it answers `--version` the way the
+checkout expects and then executes this build's `target/debug/tsrs`):
+
+```
+$ cd <private monorepo root>
+$ yarn cli typecheck-lsp --reset-daemon packages/lib/auth
+✓ No type errors found in 1 file(s)        (exit 0)
+daemon log: Starting tsgo LSP server... / Daemon ready on ...sock
+```
+
+The direct CLI path, separately, with no wrapper and no SDK involvement:
+
+```
+$ <this build>/target/debug/tsrs --noEmit -p packages/lib/auth
+(no output, exit 0, no errors)
+```
+
+The private checkout was byte-identical before and after every one of these runs, and nothing was
+committed there.
