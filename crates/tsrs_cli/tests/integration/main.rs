@@ -21,6 +21,7 @@ mod isolated;
 mod lazy_dts_build;
 mod lint_mode;
 mod lsp_daemon_readiness;
+mod project_reference_type_roots;
 mod lsp_edit_resolutions;
 mod merged_interface_check_site;
 mod npm_lib_path;
