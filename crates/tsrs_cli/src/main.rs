@@ -106,6 +106,15 @@ fn main() -> std::process::ExitCode {
             .unwrap_or(1);
         return std::process::ExitCode::from(status as u8);
     }
+    // An empty command line does nothing, as the reference's does: its `run` hands the empty argument
+    // list to the command line and returns at once, printing nothing, even in a directory whose
+    // `tsconfig.json` covers the tree — while this binary used to spend the whole ten seconds the
+    // editor daemon allows its startup probe on compiling that project. The daemon spawns the binary
+    // bare before its LSP session, so the bare command line has to stay trivial
+    // (notes/lsp-daemon-readiness.md).
+    if args.is_empty() {
+        return std::process::ExitCode::SUCCESS;
+    }
     // Type checking recurses deeply; run on a thread with a large stack
     // (Go's goroutine stacks grow on demand).
     let status = std::thread::Builder::new()
