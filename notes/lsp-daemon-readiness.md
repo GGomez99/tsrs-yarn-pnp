@@ -81,3 +81,41 @@ The remaining difference from the daemon's real run is the file set it typecheck
 dependents rather than two files from one package. The next step is to log the daemon's own
 `textDocument/didOpen` URIs with the same byte-logging shim and replay exactly those. That no
 replay received a diagnostic reply is either a slow project load or a hang, and is undiagnosed.
+
+
+## The daemon path now completes
+
+With the empty command line returning at once, the version probe answered the way the checkout's
+launcher expects, and the panic below fixed, the checkout's own typecheck command completes against
+this build:
+
+```
+Starting tsgo LSP server...
+Daemon ready on ...sock
+✓ No type errors found in 1 file(s)     (exit 0)
+```
+
+### The panic that ended sessions
+
+The daemon's own traffic replayed verbatim (initialize, initialized, didOpen, diagnostic, and the
+configuration payload the daemon sends) reproduced it with a backtrace:
+
+```
+ProjectReferenceDtsFakingVfs::get_accessible_entries
+  cachedvfs::FS<ProjectReferenceDtsFakingVfs>::get_accessible_entries
+  tsrs_module::resolver::get_automatic_type_directive_names
+  FileLoader::resolve_automatic_type_directives
+  filesparser::load_automatic_type_directives -> parse -> process_all_program_files
+```
+
+Automatic type directives were reading type-root directories through the project-reference mapper's
+declaration-faking file system, whose only answer to a directory query is the same panic the
+reference gives. The reference reads them through the program's own host instead
+(`fileloader.go:308` passes `p.host.FS()`), so the fix is to do the same rather than let the query
+reach that host.
+
+### The version probe
+
+The checkout's launcher validates the resolved binary's version report before any session: a build
+that reports a different version never reaches the LSP handshake. That is a client-side gate, and it
+is the one thing still standing between this build and the tooling running unmodified.
