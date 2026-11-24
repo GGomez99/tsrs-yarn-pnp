@@ -176,3 +176,21 @@ with this build's it is a TS2322, which is why this build reports one. That is t
 difference as the three bundled library files recorded earlier in this work — the library set this
 port carries, not resolution and not the checker. No checker work is owed for it, and the
 discrepancy in what the two arms typecheck is exactly the library text they read.
+
+
+## The first clean large-workload numbers
+
+A file-list workload of 504 files from three mostly library-level packages, two alternations, both
+arms reporting **identical diagnostics** (2,764 errors each, from compiling without a project):
+
+| arm | wall (median) | peak RSS (median) | runs |
+| --- | --- | --- | --- |
+| reference build | 2.13 s | 360 MiB | 2/2 |
+| tsrs, release profile | 1.12 s | 399 MiB | 2/2 |
+
+So on a workload this size the picture turns: this build is about twice as fast on the wall and about
+a tenth larger in peak RSS, where on the package-sized targets it was slower and about half larger.
+The earlier 1500-file run pointed the same way but could not be used, because its diagnostics differed
+— and the difference was the library text each arm reads, not the work. Two readings is not a curve:
+this is a preliminary point, and the rule stands that nothing is proposed as a performance change
+until more targets are measured and the shape (start-up versus work) is understood.
