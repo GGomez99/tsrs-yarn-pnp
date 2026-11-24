@@ -46,3 +46,26 @@ this machine's macOS, where `sample`/`/usr/bin/time -l` give peak RSS but no ret
 alternations are enough for a stable median, and which targets are big enough to show a difference
 without spending the whole measurement budget on one run. Those are C1's open questions, and the note
 records them rather than assuming an answer.
+
+
+## What the first harness run established
+
+`bench/parity.mjs` runs two binaries on one target, one arm at a time, alternating which arm goes
+first, and reports wall time and peak resident set size from the system's own `time -l`. Its first
+runs answered two of C1's open questions and surfaced a hard obstacle:
+
+- **The counter question.** Instructions retired are not available here; the harness reports wall
+  time and peak RSS and says so on every run rather than implying more. On the single run that
+  produced numbers, peak RSS did not parse, so it prints `n/a` instead of a guess.
+- **The obstacle.** Under the system's `time -l` wrapper the reference binary was killed ("command
+  terminated abnormally", 0.01 s) on every attempt, while the same target's tsrs arm completed in
+  0.50 s. The harness now reports a killed run as `KILLED by the system … no number to report` and
+  refuses to compute a median from it, so nothing that measures a kill can be read as a measurement.
+  This is the same class of death the earlier rounds saw for a release binary at the SDK path, and it
+  points at memory pressure on this machine rather than at either compiler.
+- **What that means for parity.** No before/after or arm-to-arm conclusion can be drawn on this host
+  until the reference arm can run to completion under measurement; the harness is ready for that
+  run, and the next step is a machine or a method where the reference binary is not killed — for
+  example measuring without the `time` wrapper and taking peak RSS from the kernel another way.
+- **Alternations.** One alternation is not a measurement; the harness takes `--alternations` and
+  reports the median, and a real comparison should use at least three.
