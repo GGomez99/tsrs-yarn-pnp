@@ -240,3 +240,29 @@ counters available here are wall time and sampled peak RSS (instructions retired
 on this platform), the sample is two targets, and the next measurement should be a genuinely large
 workload — a file list of several thousand files — with the same protocol, before anything is called
 a curve or a regression.
+
+
+## The three differing diagnostics on the large workload: the library text again, and one new port gap
+
+Diffing the arms' unique diagnostic lines for the 2,536-file workload:
+
+- **Line numbers inside the bundled library differ wholesale** (about 350 lines), which is expected:
+  the two `lib.dom.d.ts` files are different texts with different numbering.
+- **One real difference, two diagnostics**: in a CSS-custom-highlights unit test, this build reports
+  TS2322 (`typeof HighlightRegistry` not assignable to `{ new (): HighlightRegistry; ... }`) and
+  TS2719 (`HighlightRegistry` not assignable to `HighlightRegistry` — two unrelated types with this
+  name). The cause is in the bundled library text: this build's `lib.dom.d.ts` declares
+  `highlightsFromPoint` on `HighlightRegistry`, which the project's own type test augments
+  alongside, so the two `HighlightRegistry` interfaces never merge; the reference's library text
+  lacks that method and the declaration merges as one. This is a library-set provenance difference of
+  the same kind recorded before, but it is also the first observed case where the difference changes
+  what user code type-checks — so the bundled-library divergence is no longer only additive and a
+  follow-up that reconciles this build's DOM library with the reference's text is worth a task of its
+  own.
+- The remaining per-line difference (a TS7053 message whose type summary renders at a different
+  length) is presentation, not a difference in what is reported: same code, same file, same count.
+
+With the two arms' diagnostics now explained line by line, the timing from the large workload becomes
+quotable with that caveat: reference 7.92 s and 1,779 MiB against this build's 3.29 s and 943 MiB —
+but only two alternations were completed before the machine's pressure returned, so it stays a
+point, not a curve, and the warm-up protocol should re-measure it before any ratio is quoted.
