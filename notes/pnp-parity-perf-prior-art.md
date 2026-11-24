@@ -69,3 +69,23 @@ runs answered two of C1's open questions and surfaced a hard obstacle:
   example measuring without the `time` wrapper and taking peak RSS from the kernel another way.
 - **Alternations.** One alternation is not a measurement; the harness takes `--alternations` and
   reports the median, and a real comparison should use at least three.
+
+
+## The obstacle is the machine, not the harness
+
+The harness now samples peak RSS instead of wrapping the compiler in the system's `time`, so a
+measurement no longer depends on that wrapper. The reference arm is still stopped instantly:
+
+```
+round 1 reference KILLED by the system (signal SIGKILL) after 0.02s, no number to report
+$ <the same command, run from a shell>
+Killed: 9        (exit 137, 0.02s, no output)
+```
+
+The same binary ran the same target to completion earlier in this work — exit 0, no diagnostics,
+under a second — and now dies before it prints anything, from a shell and from the harness alike.
+That is the system killing a large process on a memory-constrained host, and it is the same death
+earlier rounds saw for a release build at the SDK path. On this machine, at this time, the reference
+arm cannot run at all, so no arm-to-arm parity number can be produced here whatever the harness
+does. The harness stays as it is: it reports such a run as killed, keeps it out of the medians, and
+labels every counter it prints; the measurement belongs on a host where the reference arm survives.

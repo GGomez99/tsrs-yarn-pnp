@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 // Serialized parity measurement for two compiler binaries on one target.
 //
-//   node bench/parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations 3] [--noEmit]
+//   node bench/parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations 3] [--sample-ms 25]
 //
-// Runs the arms one at a time, alternating which goes first, measuring wall time and peak resident
-// set size with the system time(1) so the numbers come from the operating system rather than from
-// either compiler. Nothing runs in parallel: the machine that hosts these measurements is
-// memory-constrained, and a parallel arm would contaminate both the time and the peak.
+// Runs the arms one at a time, alternating which goes first, and measures wall time plus peak
+// resident set size by sampling the running process. Nothing is wrapped around the compiler: an
+// earlier version measured through the system's time(1) and the reference arm was killed by the
+// system on every attempt, which is a property of the wrapper and the machine rather than of either
+// compiler. Sampling needs no wrapper, and it is the same instrument for both arms.
 //
-// The counters this reports are wall time and peak RSS. Instructions retired are not available on
-// this platform (notes/pnp-parity-perf-prior-art.md records that, and why), so a comparison here
-// carries those two numbers and says so rather than implying more.
-import { execFileSync, spawnSync } from "node:child_process";
+// The counters are wall time and peak RSS. Instructions retired are not available on this platform,
+// and the note that surveys the prior art says why; no comparison here implies otherwise. Peak RSS
+// from sampling can miss a spike shorter than the sampling interval, so the interval is a knob and
+// the number is labelled as sampled.
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
@@ -26,37 +28,47 @@ const rust = option("rust");
 const root = option("root");
 const target = option("target");
 const alternations = Number(option("alternations", "3"));
+const sampleMs = Number(option("sample-ms", "25"));
 if (!go || !rust || !root || !target) {
-    console.error("usage: parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations N]");
+    console.error("usage: parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations N] [--sample-ms N]");
     process.exit(2);
 }
 
-const identity = (path) => {
-    const digest = createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 16);
-    const version = spawnSync(path, ["--version"], { encoding: "utf8" }).stdout?.split("\n")[0]?.trim() ?? "";
-    return { path, name: basename(path), digest, version };
-};
+const identity = (path) => ({
+    path,
+    name: basename(path),
+    digest: createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 16),
+    version: spawnSync(path, ["--version"], { encoding: "utf8" }).stdout?.split("\n")[0]?.trim() ?? "",
+});
 
-// Peak RSS and wall time come from the system's own reporting.
-const measure = (binary) => {
+const measure = (binary) => new Promise((done) => {
     const started = process.hrtime.bigint();
-    const run = spawnSync("/usr/bin/time", ["-l", binary, "--noEmit", "-p", target], {
-        cwd: root,
-        encoding: "utf8",
-        maxBuffer: 256 << 20,
+    const child = spawn(binary, ["--noEmit", "-p", target], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+    let peakKib = 0;
+    let stdout = "";
+    let stderr = "";
+    const sampler = setInterval(() => {
+        const sample = spawnSync("ps", ["-o", "rss=", "-p", String(child.pid)], { encoding: "utf8" });
+        const kib = Number(sample.stdout?.trim() ?? "0");
+        if (Number.isFinite(kib) && kib > peakKib) {
+            peakKib = kib;
+        }
+    }, sampleMs);
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (code, signal) => {
+        clearInterval(sampler);
+        done({
+            wallSeconds: Number(process.hrtime.bigint() - started) / 1e9,
+            peakMiB: peakKib / 1024,
+            status: code,
+            signal,
+            killed: signal !== null,
+            diagnostics: stdout.split("\n").filter((line) => line.includes("error TS")).length,
+            stderrTail: stderr.trim().split("\n").slice(-2).join(" | ").slice(0, 200),
+        });
     });
-    const wallSeconds = Number(process.hrtime.bigint() - started) / 1e9;
-    const peak = /(d+)s+maximum resident set size/.exec(run.stderr ?? "");
-    const diagnostics = (run.stdout ?? "").split("\n").filter((line) => line.includes("error TS")).length;
-    const killed = (run.stderr ?? "").includes("terminated abnormally");
-    return {
-        wallSeconds,
-        peakMiB: peak ? Number(peak[1]) / (1024 * 1024) : NaN,
-        status: run.status,
-        diagnostics,
-        killed,
-    };
-};
+});
 
 const arms = [
     { label: "reference", binary: go },
@@ -69,21 +81,20 @@ if (arms[0].identity.digest === arms[1].identity.digest) {
 for (const arm of arms) {
     console.log(arm.label + ": " + arm.identity.name + " sha256:" + arm.identity.digest + " " + arm.identity.version);
 }
-console.log("target: " + target + " in " + root + ", " + alternations + " alternations, one arm at a time\n");
+console.log("target: " + target + " in " + root + ", " + alternations + " alternations, one arm at a time, RSS sampled every " + sampleMs + "ms\n");
 
 const results = { reference: [], tsrs: [] };
 for (let round = 0; round < alternations; round++) {
-    // Alternate the order so neither arm always pays for a cold page cache.
     const order = round % 2 === 0 ? arms : [...arms].reverse();
     for (const arm of order) {
-        const result = measure(arm.binary);
+        const result = await measure(arm.binary);
         results[arm.label].push(result);
         console.log(
             "round " + (round + 1) + " " + arm.label.padEnd(9) +
             (result.killed
-                ? " KILLED by the system after " + result.wallSeconds.toFixed(2) + "s, no number to report"
+                ? " KILLED by the system (signal " + result.signal + ") after " + result.wallSeconds.toFixed(2) + "s, no number to report"
                 : " wall " + result.wallSeconds.toFixed(2) + "s" +
-                  " peak " + (Number.isNaN(result.peakMiB) ? "n/a" : result.peakMiB.toFixed(0) + " MiB") +
+                  " peak " + result.peakMiB.toFixed(0) + " MiB (sampled)" +
                   " exit " + result.status +
                   " errors " + result.diagnostics),
         );
@@ -91,7 +102,7 @@ for (let round = 0; round < alternations; round++) {
 }
 
 const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
-console.log("\nsummary (median of " + alternations + "):");
+console.log("\nsummary (median of the runs that were not killed):");
 for (const arm of arms) {
     const runs = results[arm.label].filter((run) => !run.killed);
     if (runs.length === 0) {
@@ -101,12 +112,21 @@ for (const arm of arms) {
     console.log(
         "  " + arm.label.padEnd(9) +
         " wall " + median(runs.map((run) => run.wallSeconds)).toFixed(2) + "s" +
-        " peak " + (Number.isNaN(median(runs.map((run) => run.peakMiB))) ? "n/a" : median(runs.map((run) => run.peakMiB)).toFixed(0) + " MiB") +
-        " (min wall " + Math.min(...runs.map((run) => run.wallSeconds)).toFixed(2) + "s)",
+        " peak " + median(runs.map((run) => run.peakMiB)).toFixed(0) + " MiB (sampled)" +
+        " runs " + runs.length + "/" + results[arm.label].length,
     );
 }
-const mismatched = arms
-    .map((arm) => results[arm.label].map((run) => run.diagnostics))
-    .reduce((left, right) => (left.join(",") === right.join(",") ? left : null));
-console.log("\ndiagnostics per run match between arms: " + (mismatched ? "yes" : "NO — inspect before drawing any conclusion"));
-console.log("counters: wall time and peak RSS only; instructions retired are not available on this platform");
+const counts = arms.map((arm) => results[arm.label].filter((run) => !run.killed).map((run) => run.diagnostics).join(","));
+if (counts[0] === counts[1]) {
+    console.log("\ndiagnostics per measured run match between arms");
+} else {
+    console.log("\ndiagnostics per run DIFFER between arms — inspect before drawing any conclusion");
+    for (const arm of arms) {
+        for (const run of results[arm.label]) {
+            if (run.stderrTail) {
+                console.log("  " + arm.label + ": " + run.stderrTail);
+            }
+        }
+    }
+}
+console.log("counters: wall time and sampled peak RSS only; instructions retired are not available on this platform");
