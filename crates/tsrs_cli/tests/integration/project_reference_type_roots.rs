@@ -36,11 +36,15 @@ fn write_fixture(dir: &Path) {
     write(dir, "lib/index.ts", "export const value = 1;\n");
 }
 
-/// A program that has a referenced project and a manifest type root builds and reports no
-/// declaration-faking-host failure. The panic this configuration is near — automatic type
-/// directives asking that host for a directory listing — was reproduced through the editor
-/// daemon's own session (notes/lsp-daemon-readiness.md), and this case guards the configuration
-/// from regressing into it.
+/// A program with a referenced project and a manifest type root builds cleanly.
+///
+/// The declaration-faking host’s panic (automatic type directives asking that host for a
+/// directory listing) was reproduced through the editor daemon’s session, which reaches the
+/// loader the same way this build command does (notes/lsp-daemon-readiness.md). The daemon
+/// session itself cannot be pinned here yet: replaying its exact traffic against the built
+/// binary hangs on this fixture in a way the armed session does not, and the pin that exists
+/// is the CLI configuration. Do not claim more: this test does not itself drive the daemon
+/// traffic.
 #[test]
 fn a_program_with_references_and_type_roots_builds() {
     let dir = std::env::temp_dir().join(format!("tsrs-refs-types-{}", std::process::id()));
