@@ -91,12 +91,33 @@ does. The harness stays as it is: it reports such a run as killed, keeps it out 
 labels every counter it prints; the measurement belongs on a host where the reference arm survives.
 
 
+## Which reference binary the tables measured
+
+The reference build that the private checkout’s tooling resolves is managed and rotated by that
+tooling, and it changed at least twice during this work. In the order the digests appeared:
+
+1. `a1037855…`, version 1.15;
+2. `0de0e079…`, still version 1.15, rotated by the tooling around November 20;
+3. `37e415ac01ab4d64ac1d2b8b599349de6e1da9a886b3996de4ea2797437b864c`, version 1.16, which is what
+   the checkout resolves now.
+
+What this means for the tables below:
+
+- The per-change before/after tables (changes 1–3) compare tsrs with tsrs. They do not depend on
+  the reference binary at all.
+- The final table, “Where the three changes leave the comparison”, measured `37e415ac…`: the
+  harness printed that digest on every run.
+- For the earliest tables, the raw harness output is no longer available, and accounts of which
+  reference binary they measured have conflicted. Their reference identity cannot now be
+  re-verified. So the “before these changes, 1.2–1.5× slower and 1.4–1.5× heavier” comparison
+  rests on an uncertain baseline and is indicative only.
+
 ## The first parity numbers, and the path that will not execute
 
 Two findings, one measurement. The measurement (target: a 165-file package of the private monorepo;
 three alternations, one arm at a time, release against release, peak RSS sampled every 25 ms):
 
-Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves (version string 7.1.0-dev); which digest this table measured cannot now be re-verified from logs (see “Which reference binary the tables measured” above). It was run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall (median) | peak RSS (median) | runs | diagnostics |
 | --- | --- | --- | --- | --- |
@@ -121,7 +142,7 @@ that spawns from there is exactly what the daemon work depends on.
 
 A second target confirms the shape (a 220-file package, the same method and the same arms):
 
-Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves (version string 7.1.0-dev); which digest this table measured cannot now be re-verified from logs (see “Which reference binary the tables measured” above). It was run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
@@ -137,7 +158,7 @@ up.
 
 A third run took the repository root's own project (`--target tsconfig.json`) with one alternation:
 
-Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves (version string 7.1.0-dev); which digest this table measured cannot now be re-verified from logs (see “Which reference binary the tables measured” above). It was run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall | peak RSS | exit |
 | --- | --- | --- | --- |
@@ -189,7 +210,7 @@ discrepancy in what the two arms typecheck is exactly the library text they read
 A file-list workload of 504 files from three mostly library-level packages, two alternations, both
 arms reporting **identical diagnostics** (2,764 errors each, from compiling without a project):
 
-Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves, version 7.1.0-dev, sha256 37e415ac01ab4d6… (the harness prints it on every run), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
+Reference arm: the Go build of the reference compiler with Yarn PnP support that the checkout’s tooling resolves (version string 7.1.0-dev); which digest this table measured cannot now be re-verified from logs (see “Which reference binary the tables measured” above). It was run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. The checkout’s tooling manages and rotates that file, so the copy measured here is identified by its digest, not by its name in the checkout. Tsrs arm: this repository’s release profile, sha256 93baa08f… (tag `pnp-v1`).
 
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
@@ -294,9 +315,8 @@ less peak RSS for this build — is now the best-supported number the harness ha
 
 ## Control and fixed-cost isolation (round 3)
 
-Corrections first. The tables above measured the reference binary with digest 37e415ac… (version
-7.1.0-dev), which the harness printed on every run. An earlier edit labelled them with a1037855…,
-the binary of a different, refuted comparison; that label was wrong and is fixed above. Second,
+Corrections first. An earlier edit labelled the tables above with a1037855… as if that were
+certain; it is not, and the labels now say so (see “Which reference binary the tables measured”). Second,
 instructions retired *are* available on this machine: macOS `/usr/bin/time -l` reports
 `instructions retired` and `peak memory footprint` along with the kernel’s exact maximum resident
 set size. The earlier kills under that wrapper were the SDK-path anomaly
@@ -453,7 +473,9 @@ packages (the reference’s own rounds range over 50 MiB there). It is above the
 root project by about 9% (249 against 273 MiB median, +24 MiB) and on the smallest package by about
 19% (196 against 233 MiB median, +37 MiB; reference rounds 194–200 MiB, tsrs rounds 230–234 MiB),
 and about half the reference on the large workload. Before
-these changes, on the same targets, this build was 1.2–1.5× slower and 1.4–1.5× heavier;
+these changes, on the same targets, this build was 1.2–1.5× slower and 1.4–1.5× heavier (an
+indicative figure only: the reference binary those earlier tables measured cannot now be
+re-verified, see “Which reference binary the tables measured”);
 the non-PnP control showed that gap was the PnP path, and the profile showed it was the manifest
 load first and archive reads second.
 
