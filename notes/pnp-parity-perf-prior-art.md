@@ -115,3 +115,17 @@ memory pressure that was first suspected. It is also the same shape as the death
 for a release build at that path, which suggests something on this machine refuses to execute
 binaries from the checkout's SDK directory — worth settling on the client side, because the tooling
 that spawns from there is exactly what the daemon work depends on.
+
+
+A second target confirms the shape (a 220-file package, the same method and the same arms):
+
+| arm | wall (median) | peak RSS (median) | runs |
+| --- | --- | --- | --- |
+| reference build | 0.62 s | 269 MiB | 3/3 |
+| tsrs, release profile | 0.76 s | 404 MiB | 3/3 |
+
+Same diagnostics on every run again. Across the two targets the reference is the faster and the
+smaller of the two by roughly a fifth to a half on the wall and about half on peak RSS, which is a
+consistent first picture rather than a single reading — and, because these targets are package-sized,
+it says nothing yet about a whole-project or multi-package run, which the next measurement should take
+up.
