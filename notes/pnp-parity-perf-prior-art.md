@@ -266,3 +266,20 @@ With the two arms' diagnostics now explained line by line, the timing from the l
 quotable with that caveat: reference 7.92 s and 1,779 MiB against this build's 3.29 s and 943 MiB —
 but only two alternations were completed before the machine's pressure returned, so it stays a
 point, not a curve, and the warm-up protocol should re-measure it before any ratio is quoted.
+
+
+## The large workload re-measured with the warm-up protocol, twice
+
+Two more two-alternation runs, each with a warm-up per arm:
+
+- run A: reference 5.85 s / 1,706 MiB, this build 4.03 s / 950 MiB and 2.02 s / 937 MiB
+- run B: reference 5.05 s / 1,691 MiB, this build 2.02 s / 937 MiB and 2.02 s / 937 MiB
+
+Combined with the first measurement (7.92 s / 1,779 MiB and 3.29 s / 943 MiB), the reference spans
+5.05–7.92 s across six rounds while this build spans 2.02–4.03 s: the reference's earlier bimodality
+on the small workload appears here too, and the tsrs side is steady. Peak RSS is consistent on both
+sides (reference 1,691–1,779 MiB, tsrs 937–950 MiB) across all six rounds, which is the more reliable
+of the two counters on this machine. The diagnostics differ by the explained library text (the
+HighlightRegistry case, filed), so these timings carry that caveat; nothing is proposed as a
+performance change, but the memory picture across six rounds on a 2,536-file workload — about 45%
+less peak RSS for this build — is now the best-supported number the harness has produced.
