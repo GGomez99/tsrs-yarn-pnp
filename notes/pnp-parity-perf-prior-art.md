@@ -96,6 +96,8 @@ labels every counter it prints; the measurement belongs on a host where the refe
 Two findings, one measurement. The measurement (target: a 165-file package of the private monorepo;
 three alternations, one arm at a time, release against release, peak RSS sampled every 25 ms):
 
+Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
+
 | arm | wall (median) | peak RSS (median) | runs | diagnostics |
 | --- | --- | --- | --- | --- |
 | reference build | 0.43 s | 277 MiB | 3/3 | none |
@@ -119,6 +121,8 @@ that spawns from there is exactly what the daemon work depends on.
 
 A second target confirms the shape (a 220-file package, the same method and the same arms):
 
+Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
+
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
 | reference build | 0.62 s | 269 MiB | 3/3 |
@@ -132,6 +136,8 @@ up.
 
 
 A third run took the repository root's own project (`--target tsconfig.json`) with one alternation:
+
+Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
 
 | arm | wall | peak RSS | exit |
 | --- | --- | --- | --- |
@@ -182,6 +188,8 @@ discrepancy in what the two arms typecheck is exactly the library text they read
 
 A file-list workload of 504 files from three mostly library-level packages, two alternations, both
 arms reporting **identical diagnostics** (2,764 errors each, from compiling without a project):
+
+Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d6805856214d730c1e58808e4190e51d4ea3b6a13ccac771dbde89a2 at the time of these tables; the file is tooling-managed and rotates — as of this writing sha256 0de0e079ca54d45cd5662ea6af4116a4810f5a2796e38c5b80d0cee36e98ca86), run from a copy outside the checkout because the checkout’s SDK path is the one this machine kills. Tsrs arm: this repository’s release profile at the HEAD each table was recorded at.
 
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
