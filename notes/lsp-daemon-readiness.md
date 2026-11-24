@@ -159,7 +159,7 @@ checkout expects and then executes this build's `target/debug/tsrs`):
 
 ```
 $ cd <private monorepo root>
-$ yarn cli typecheck-lsp --reset-daemon packages/lib/auth
+$ yarn cli typecheck-lsp --reset-daemon <one package>
 ✓ No type errors found in 1 file(s)        (exit 0)
 daemon log: Starting tsgo LSP server... / Daemon ready on ...sock
 ```
@@ -167,7 +167,7 @@ daemon log: Starting tsgo LSP server... / Daemon ready on ...sock
 The direct CLI path, separately, with no wrapper and no SDK involvement:
 
 ```
-$ <this build>/target/debug/tsrs --noEmit -p packages/lib/auth
+$ <this build>/target/debug/tsrs --noEmit -p <the same package>
 (no output, exit 0, no errors)
 ```
 
