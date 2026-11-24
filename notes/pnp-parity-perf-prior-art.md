@@ -449,8 +449,10 @@ Diagnostics matched on every package target. On the large workload the arms diff
 diagnostics explained above (the bundled DOM library’s `HighlightRegistry`), which is library text,
 not resolution, so its row carries that caveat. Against the reference, this build is now faster on
 the wall on every target and retires 30–65% fewer instructions. Peak memory is at parity on the
-packages (the reference’s own rounds range over 50 MiB there), about 10% above it on the root
-project and the smallest package (+24 and +35 MiB), and about half on the large workload. Before
+packages (the reference’s own rounds range over 50 MiB there). It is above the reference on the
+root project by about 9% (249 against 273 MiB median, +24 MiB) and on the smallest package by about
+19% (196 against 233 MiB median, +37 MiB; reference rounds 194–200 MiB, tsrs rounds 230–234 MiB),
+and about half the reference on the large workload. Before
 these changes, on the same targets, this build was 1.2–1.5× slower and 1.4–1.5× heavier;
 the non-PnP control showed that gap was the PnP path, and the profile showed it was the manifest
 load first and archive reads second.
