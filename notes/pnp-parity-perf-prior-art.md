@@ -100,8 +100,8 @@ Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d680
 
 | arm | wall (median) | peak RSS (median) | runs | diagnostics |
 | --- | --- | --- | --- | --- |
-| reference build | 0.43 s | 277 MiB | 3/3 | none |
-| tsrs, release profile | 0.64 s | 393 MiB | 3/3 | none, same as the reference |
+| reference build | 0.43 s | 277 MiB (sampled) | 3/3 | none |
+| tsrs, release profile | 0.64 s | 393 MiB (sampled) | 3/3 | none, same as the reference |
 
 Diagnostics matched on every run, so the two arms did the same work; the difference is time and
 memory, roughly one and a half times on the wall and a little under one and a half on peak RSS for
@@ -125,8 +125,8 @@ Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d680
 
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
-| reference build | 0.62 s | 269 MiB | 3/3 |
-| tsrs, release profile | 0.76 s | 404 MiB | 3/3 |
+| reference build | 0.62 s | 269 MiB (sampled) | 3/3 |
+| tsrs, release profile | 0.76 s | 404 MiB (sampled) | 3/3 |
 
 Same diagnostics on every run again. Across the two targets the reference is the faster and the
 smaller of the two by roughly a fifth to a half on the wall and about half on peak RSS, which is a
@@ -141,8 +141,8 @@ Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d680
 
 | arm | wall | peak RSS | exit |
 | --- | --- | --- | --- |
-| reference build | 0.70 s | 212 MiB | 0 |
-| tsrs, release profile | 0.54 s | 412 MiB | 0 |
+| reference build | 0.70 s | 212 MiB (sampled) | 0 |
+| tsrs, release profile | 0.54 s | 412 MiB (sampled) | 0 |
 
 Same diagnostics again, but the numbers say something about the method rather than about the two
 compilers: the root project is small enough that both arms finish in well under a second, so at this
@@ -193,8 +193,8 @@ Reference arm: the binary the checkout’s tooling resolves (sha256 a1037855d680
 
 | arm | wall (median) | peak RSS (median) | runs |
 | --- | --- | --- | --- |
-| reference build | 2.13 s | 360 MiB | 2/2 |
-| tsrs, release profile | 1.12 s | 399 MiB | 2/2 |
+| reference build | 2.13 s | 360 MiB (sampled) | 2/2 |
+| tsrs, release profile | 1.12 s | 399 MiB (sampled) | 2/2 |
 
 So on a workload this size the picture turns: this build is about twice as fast on the wall and about
 a tenth larger in peak RSS, where on the package-sized targets it was slower and about half larger.
@@ -207,7 +207,7 @@ until more targets are measured and the shape (start-up versus work) is understo
 ## Five alternations on the same workload: the reference is bimodal, so the medians are not comparable
 
 The same 504-file workload with five alternations (diagnostics identical on all ten runs, 2,764
-each) produced this pair of medians — reference 2.48 s and 368 MiB, this build 1.01 s and 393 MiB —
+each) produced this pair of medians — reference 2.48 s and 368 MiB (sampled), this build 1.01 s and 393 MiB (sampled) —
 but the individual runs say the medians should not be read as they stand: the reference's wall times
 split into two clusters, about 2.5 s in some rounds and about 0.7 s in others, while this build's
 stayed between 0.6 s and 1.1 s. A median over a bimodal sample describes neither mode.
@@ -232,15 +232,15 @@ diagnostics in all ten):
 - tsrs: 0.62, 0.59, 0.62, 0.61, 0.80 s — median 0.62 s, peak 394 MiB (sampled)
 
 On this 504-file workload, wall time is a wash (0.62 s against 0.74 s, both far inside run-to-run
-spread on this machine) and peak RSS is 394 MiB against 358 MiB (both sampled), about a tenth more for this build.
+spread on this machine) and peak RSS is 394 MiB (sampled) against 358 MiB (sampled) (both sampled), about a tenth more for this build.
 That is the first stable number the harness has produced, and it is per-round above so the spread is
 visible rather than hidden behind a median.
 
 The package-sized target (220 files, five alternations with the same protocol) keeps its earlier
 shape, cleanly this time:
 
-- reference: median 0.44 s, peak 249 MiB (sampled; rounds 0.35–0.46 s)
-- tsrs: median 0.61 s, peak 400 MiB (sampled; rounds 0.55–0.61 s)
+- reference: median 0.44 s, peak 249 MiB (sampled) (sampled; rounds 0.35–0.46 s)
+- tsrs: median 0.61 s, peak 400 MiB (sampled) (sampled; rounds 0.55–0.61 s)
 
 So at small sizes this build is slower and larger on both counts; at the 504-file size the wall is a
 wash and the memory difference is about a tenth. No performance change is proposed from this: the
@@ -271,7 +271,7 @@ Diffing the arms' unique diagnostic lines for the 2,536-file workload:
   length) is presentation, not a difference in what is reported: same code, same file, same count.
 
 With the two arms' diagnostics now explained line by line, the timing from the large workload becomes
-quotable with that caveat: reference 7.92 s and 1,779 MiB against this build's 3.29 s and 943 MiB —
+quotable with that caveat: reference 7.92 s and 1,779 MiB (sampled) against this build's 3.29 s and 943 MiB (sampled) —
 but only two alternations were completed before the machine's pressure returned, so it stays a
 point, not a curve, and the warm-up protocol should re-measure it before any ratio is quoted.
 
@@ -280,13 +280,13 @@ point, not a curve, and the warm-up protocol should re-measure it before any rat
 
 Two more two-alternation runs, each with a warm-up per arm:
 
-- run A: reference 5.85 s / 1,706 MiB, this build 4.03 s / 950 MiB and 2.02 s / 937 MiB
-- run B: reference 5.05 s / 1,691 MiB, this build 2.02 s / 937 MiB and 2.02 s / 937 MiB
+- run A: reference 5.85 s / 1,706 MiB (sampled), this build 4.03 s / 950 MiB (sampled) and 2.02 s / 937 MiB (sampled)
+- run B: reference 5.05 s / 1,691 MiB (sampled), this build 2.02 s / 937 MiB (sampled) and 2.02 s / 937 MiB (sampled)
 
-Combined with the first measurement (7.92 s / 1,779 MiB and 3.29 s / 943 MiB), the reference spans
+Combined with the first measurement (7.92 s / 1,779 MiB (sampled) and 3.29 s / 943 MiB (sampled)), the reference spans
 5.05–7.92 s across six rounds while this build spans 2.02–4.03 s: the reference's earlier bimodality
 on the small workload appears here too, and the tsrs side is steady. Peak RSS is consistent on both
-sides (reference 1,691–1,779 MiB, tsrs 937–950 MiB) across all six rounds, which is the more reliable
+sides (reference 1,691–1,779 MiB (sampled), tsrs 937–950 MiB (sampled)) across all six rounds, which is the more reliable
 of the two counters on this machine. The diagnostics differ by the explained library text (the
 HighlightRegistry case, filed), so these timings carry that caveat; nothing is proposed as a
 performance change, but the memory picture across six rounds on a 2,536-file workload — about 45%
