@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A directory installed the way Yarn installs one without a node_modules tree: a manifest naming a
+/// A directory installed the way Yarn installs one without a `node_modules` tree: a manifest naming a
 /// package that sits in the project, a config, and a source file that imports it.
 fn write_fixture(dir: &std::path::Path, source: &str) {
     std::fs::write(
