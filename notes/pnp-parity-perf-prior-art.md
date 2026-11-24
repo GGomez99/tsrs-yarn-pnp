@@ -89,3 +89,29 @@ earlier rounds saw for a release build at the SDK path. On this machine, at this
 arm cannot run at all, so no arm-to-arm parity number can be produced here whatever the harness
 does. The harness stays as it is: it reports such a run as killed, keeps it out of the medians, and
 labels every counter it prints; the measurement belongs on a host where the reference arm survives.
+
+
+## The first parity numbers, and the path that will not execute
+
+Two findings, one measurement. The measurement (target: a 165-file package of the private monorepo;
+three alternations, one arm at a time, release against release, peak RSS sampled every 25 ms):
+
+| arm | wall (median) | peak RSS (median) | runs | diagnostics |
+| --- | --- | --- | --- | --- |
+| reference build | 0.43 s | 277 MiB | 3/3 | none |
+| tsrs, release profile | 0.64 s | 393 MiB | 3/3 | none, same as the reference |
+
+Diagnostics matched on every run, so the two arms did the same work; the difference is time and
+memory, roughly one and a half times on the wall and a little under one and a half on peak RSS for
+this target. Instructions retired are still not available here, so the comparison rests on wall time
+and sampled peak RSS, and sampled peak can miss a spike shorter than the interval.
+
+The finding that made the measurement possible: **the reference binary is killed by the system when
+it is executed from the checkout's SDK path, and runs when the byte-identical copy under /tmp is
+executed instead.** Same bytes, same `com.apple.provenance` attribute, valid signature — only the
+path differs. Every attempt to run it in place, from a shell or from the harness, ends in
+`Killed: 9` in about twenty milliseconds, with free memory in abundance, so this is not the
+memory pressure that was first suspected. It is also the same shape as the death earlier rounds saw
+for a release build at that path, which suggests something on this machine refuses to execute
+binaries from the checkout's SDK directory — worth settling on the client side, because the tooling
+that spawns from there is exactly what the daemon work depends on.
