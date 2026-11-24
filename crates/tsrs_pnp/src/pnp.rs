@@ -36,9 +36,11 @@ pub fn init_pnp_project(fs: Arc<dyn FS>, file_path: &str) -> Option<(Arc<dyn FS>
     Some(pnp_project_for(fs, Arc::new(pnp_api)))
 }
 
-/// The pair `init_pnp_project` builds, for a manifest the caller already read: `fs` wrapped in the
-/// archive overlay, and the API itself. The reference reads the manifest once per process
-/// (`tsc/cmd/tsc/sys.go`), and a caller that has it must not parse it again.
+/// The pair `init_pnp_project` builds, for a manifest the caller already read.
+///
+/// `fs` is wrapped in the archive overlay and returned with the API itself. The reference reads the
+/// manifest once per process (`tsc/cmd/tsc/sys.go`), and a caller that has it must not parse it
+/// again.
 pub fn pnp_project_for(fs: Arc<dyn FS>, pnp_api: Arc<PnpApi>) -> (Arc<dyn FS>, Arc<PnpApi>) {
     (Arc::new(crate::pnpvfs_from(fs)), pnp_api)
 }

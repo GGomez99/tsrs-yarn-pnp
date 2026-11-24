@@ -376,3 +376,33 @@ large workload included. This is a PnP-path win, not an engine one: the work rem
 parse. Behavior: the four PnP cases pass 4/4 in every baseline group, tsrs_pnp (14), tsrs_vfs
 (101), tsrs_module (40) and tsrs_project (150) pass, and `tools/regressions.sh` passes 57 with
 none failing.
+### Change 2: move the tree’s strings into the registry, and free the payload first
+
+The reference builds the same generic tree (`map[string]any`) and then a typed registry from it,
+but its registry shares the tree’s strings: a Go string is an immutable view, so copying one copies
+a pointer. This port cloned every string into the registry, and it kept the 36 MB payload alive
+while it did. The manifest holds 13,793 package names, 16,365 versions, 219,929 dependency pairs
+and about 652,000 strings, so each copy is large. The parse now consumes the tree by value, moving
+its strings into the registry, and drops the payload as soon as the tree exists. A repeated key
+still keeps its last value, as a Go map does. Before is change 1’s release build, after is this one:
+
+| target | round | before: wall / peak RSS / instructions | after: wall / peak RSS / instructions |
+| --- | --- | --- | --- |
+| empty file at the root | 1 | 0.27 s / 232 MiB / 3.68 G | 0.25 s / 178 MiB / 3.56 G |
+| | 2 | 0.26 s / 233 MiB / 3.68 G | 0.25 s / 178 MiB / 3.55 G |
+| | 3 | 0.25 s / 232 MiB / 3.67 G | 0.25 s / 178 MiB / 3.56 G |
+| 220-file package | 1 | 0.41 s / 320 MiB / 5.82 G | 0.33 s / 275 MiB / 5.62 G |
+| | 2 | 0.36 s / 323 MiB / 5.76 G | 0.34 s / 271 MiB / 5.61 G |
+| | 3 | 0.43 s / 321 MiB / 5.76 G | 0.49 s / 280 MiB / 5.67 G |
+| 2,536-file workload | 1 | 1.37 s / 853 MiB / 32.82 G | 1.40 s / 830 MiB / 33.29 G |
+| | 2 | 1.47 s / 854 MiB / 32.77 G | 1.47 s / 832 MiB / 33.01 G |
+| | 3 | 1.42 s / 847 MiB / 32.85 G | 1.39 s / 844 MiB / 32.67 G |
+
+Diagnostics were identical in every round. On the small targets this removes about 45–55 MiB of
+peak and about 0.15 G instructions; wall time is within spread. On the large workload the peak
+falls only about 15 MiB and the instruction difference is inside the run-to-run spread (before
+32.77–32.85 G, after 32.67–33.29 G), so no instruction claim is made for it. That is the expected
+shape: the change shrinks a transient of the load, and only on small targets does the load set
+the peak. Behavior: the four PnP cases pass 4/4 in every baseline group, tsrs_pnp (14), tsrs_vfs
+(101), tsrs_module (40, plus one test that was already ignored) and tsrs_project (150) pass, and
+`tools/regressions.sh` passes 57 with none failing.

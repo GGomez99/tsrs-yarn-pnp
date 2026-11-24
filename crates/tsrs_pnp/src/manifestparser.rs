@@ -120,7 +120,11 @@ pub fn parse_manifest_from_path(fs: &dyn FS, manifest_dir: &str) -> Result<PnpMa
         extract_pnp_data_string_from_path(fs, &script_path)?
     };
 
-    parse_manifest_from_data(&pnp_data_string, manifest_dir)
+    let raw_data = unmarshal_manifest(&pnp_data_string)?;
+    // The payload is as large as the manifest itself and the tree owns copies of its strings, so
+    // the payload is freed before the registry is built out of the tree.
+    drop(pnp_data_string);
+    Ok(parse_pnp_manifest(raw_data, manifest_dir))
 }
 
 /// Extracts the serialized manifest out of the loader script.
@@ -150,89 +154,84 @@ pub fn parse_manifest_from_data(
     pnp_data_string: &str,
     manifest_dir: &str,
 ) -> Result<PnpManifestData, String> {
-    let raw_data =
-        json::unmarshal(pnp_data_string).map_err(|err| format!("failed to parse JSON PnP data: {err}"))?;
-    let Value::Object(raw_data) = raw_data else {
-        return Err("failed to parse JSON PnP data: expected an object".to_string());
-    };
+    Ok(parse_pnp_manifest(unmarshal_manifest(pnp_data_string)?, manifest_dir))
+}
 
-    Ok(parse_pnp_manifest(&raw_data, manifest_dir))
+fn unmarshal_manifest(pnp_data_string: &str) -> Result<JsonMap, String> {
+    match json::unmarshal(pnp_data_string) {
+        Ok(Value::Object(raw_data)) => Ok(raw_data),
+        Ok(_) => Err("failed to parse JSON PnP data: expected an object".to_string()),
+        Err(err) => Err(format!("failed to parse JSON PnP data: {err}")),
+    }
 }
 
 /// Reads the manifest from already-parsed data. Shapes the reader does not recognize are skipped,
 /// as in Go, so a corrupt manifest parses to an empty registry instead of failing.
-fn parse_pnp_manifest(raw_data: &JsonMap, manifest_dir: &str) -> PnpManifestData {
+///
+/// The tree is consumed: its strings move into the registry instead of being copied. The reference
+/// shares them for free (a Go string is an immutable view), and a copy here would hold every string
+/// of the manifest twice at the load's peak.
+fn parse_pnp_manifest(raw_data: JsonMap, manifest_dir: &str) -> PnpManifestData {
     let mut data = PnpManifestData::new(manifest_dir);
 
-    if let Some(Value::Array(roots)) = raw_data.get("dependencyTreeRoots") {
-        for root in roots {
-            if let Value::Object(root_map) = root {
-                data.dependency_tree_roots.push(Locator {
-                    name: get_field(root_map, "name", parse_string),
-                    reference: get_field(root_map, "reference", parse_string),
-                });
-            }
-        }
-    }
-
-    let ignore_pattern_data = get_field(raw_data, "ignorePatternData", parse_string);
-    if !ignore_pattern_data.is_empty() {
-        // Skipping ignorePatternData if the regex is invalid, which can happen if the regex is not
-        // compatible with the regex syntax this port understands.
-        data.ignore_pattern_data = Regex::new(&ignore_pattern_data).ok();
-    }
-
-    data.enable_top_level_fallback = get_field(raw_data, "enableTopLevelFallback", parse_bool);
-    data.fallback_pool = get_field(raw_data, "fallbackPool", parse_package_dependencies);
-
-    if let Some(Value::Array(exclusions)) = raw_data.get("fallbackExclusionList") {
-        for exclusion in exclusions {
-            if let Value::Array(entries) = exclusion
-                && entries.len() == 2
-            {
-                let name = parse_string(&entries[0]);
-                let entries = parse_string_array(&entries[1]);
-                data.fallback_exclusion_map
-                    .insert(name.clone(), FallbackExclusion { name, entries });
-            }
-        }
-    }
-
-    if let Some(Value::Array(registry_data)) = raw_data.get("packageRegistryData") {
-        for entry in registry_data {
-            let Value::Array(entry_arr) = entry else { continue };
-            if entry_arr.len() != 2 {
-                continue;
-            }
-            let ident = parse_string(&entry_arr[0]);
-            let Value::Array(versions) = &entry_arr[1] else { continue };
-
-            for version in versions {
-                let Value::Array(version_arr) = version else { continue };
-                if version_arr.len() != 2 {
-                    continue;
+    // A repeated key keeps its last value, as a Go map does.
+    for (key, value) in raw_data {
+        match key.as_str() {
+            "dependencyTreeRoots" => {
+                let Value::Array(roots) = value else { continue };
+                for root in roots {
+                    let Value::Object(root_map) = root else { continue };
+                    let mut locator = Locator { name: String::new(), reference: String::new() };
+                    for (field, field_value) in root_map {
+                        match field.as_str() {
+                            "name" => locator.name = into_string(field_value),
+                            "reference" => locator.reference = into_string(field_value),
+                            _ => {}
+                        }
+                    }
+                    data.dependency_tree_roots.push(locator);
                 }
-                let reference = parse_string(&version_arr[0]);
-                let Value::Object(info_map) = &version_arr[1] else { continue };
-
-                let package_info = Arc::new(PackageInfo {
-                    package_location: get_field(info_map, "packageLocation", parse_string),
-                    package_dependencies: get_field(
-                        info_map,
-                        "packageDependencies",
-                        parse_package_dependencies,
-                    ),
-                    link_type: LinkType::parse(&get_field(info_map, "linkType", parse_string)),
-                    discard_from_lookup: get_field(info_map, "discardFromLookup", parse_bool),
-                    package_peers: get_field(info_map, "packagePeers", parse_string_array),
-                });
-
-                data.package_registry_map
-                    .entry(ident.clone())
-                    .or_default()
-                    .insert(reference.clone(), Arc::clone(&package_info));
-                data.add_package_to_trie(&ident, &reference, &package_info);
             }
+            "ignorePatternData" => {
+                let ignore_pattern_data = into_string(value);
+                if !ignore_pattern_data.is_empty() {
+                    // Skipping ignorePatternData if the regex is invalid, which can happen if the
+                    // regex is not compatible with the regex syntax this port understands.
+                    data.ignore_pattern_data = Regex::new(&ignore_pattern_data).ok();
+                }
+            }
+            "enableTopLevelFallback" => data.enable_top_level_fallback = matches!(value, Value::Bool(true)),
+            "fallbackPool" => data.fallback_pool = into_package_dependencies(value),
+            "fallbackExclusionList" => {
+                let Value::Array(exclusions) = value else { continue };
+                for exclusion in exclusions {
+                    let Some([name, entries]) = into_pair(exclusion) else { continue };
+                    let name = into_string(name);
+                    let entries = into_string_array(entries);
+                    data.fallback_exclusion_map
+                        .insert(name.clone(), FallbackExclusion { name, entries });
+                }
+            }
+            "packageRegistryData" => {
+                let Value::Array(registry_data) = value else { continue };
+                for entry in registry_data {
+                    let Some([ident, versions]) = into_pair(entry) else { continue };
+                    let ident = into_string(ident);
+                    let Value::Array(versions) = versions else { continue };
+                    for version in versions {
+                        let Some([reference, info]) = into_pair(version) else { continue };
+                        let reference = into_string(reference);
+                        let Value::Object(info_map) = info else { continue };
+                        let package_info = Arc::new(into_package_info(info_map));
+                        data.add_package_to_trie(&ident, &reference, &package_info);
+                        data.package_registry_map
+                            .entry(ident.clone())
+                            .or_default()
+                            .insert(reference, package_info);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -279,52 +278,70 @@ impl PnpManifestData {
     }
 }
 
-fn parse_string(value: &Value) -> String {
+fn into_package_info(info_map: JsonMap) -> PackageInfo {
+    let mut info = PackageInfo {
+        package_location: String::new(),
+        package_dependencies: Vec::new(),
+        link_type: LinkType::Other,
+        discard_from_lookup: false,
+        package_peers: Vec::new(),
+    };
+    for (field, value) in info_map {
+        match field.as_str() {
+            "packageLocation" => info.package_location = into_string(value),
+            "packageDependencies" => info.package_dependencies = into_package_dependencies(value),
+            "linkType" => info.link_type = LinkType::parse(&into_string(value)),
+            "discardFromLookup" => info.discard_from_lookup = matches!(value, Value::Bool(true)),
+            "packagePeers" => info.package_peers = into_string_array(value),
+            _ => {}
+        }
+    }
+    info
+}
+
+/// The two members of a two-element array, the shape most manifest entries take.
+fn into_pair(value: Value) -> Option<[Value; 2]> {
+    let Value::Array(items) = value else { return None };
+    <[Value; 2]>::try_from(items).ok()
+}
+
+fn into_string(value: Value) -> String {
     match value {
-        Value::String(text) => text.clone(),
+        Value::String(text) => text,
         _ => String::new(),
     }
 }
 
-fn parse_bool(value: &Value) -> bool {
-    matches!(value, Value::Bool(true))
-}
-
-fn parse_string_array(value: &Value) -> Vec<String> {
+fn into_string_array(value: Value) -> Vec<String> {
     let Value::Array(items) = value else { return Vec::new() };
-    items.iter().filter_map(|item| match item {
-        Value::String(text) => Some(text.clone()),
+    items.into_iter().filter_map(|item| match item {
+        Value::String(text) => Some(text),
         _ => None,
     }).collect()
 }
 
-fn parse_package_dependencies(value: &Value) -> Vec<PackageDependency> {
+fn into_package_dependencies(value: Value) -> Vec<PackageDependency> {
     let Value::Array(items) = value else { return Vec::new() };
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(items.len());
     for item in items {
-        let Value::Array(pair) = item else { continue };
-        if pair.len() != 2 {
-            continue;
-        }
-        let ident = parse_string(&pair[0]);
-        match &pair[1] {
+        let Some([ident, target]) = into_pair(item) else { continue };
+        let ident = into_string(ident);
+        match target {
             // A plain reference, or an alias: [aliasName, reference].
-            Value::String(reference) => result.push(PackageDependency {
-                ident,
-                reference: reference.clone(),
-                alias_name: String::new(),
-            }),
-            Value::Array(alias_pair) if alias_pair.len() == 2 => result.push(PackageDependency {
-                ident,
-                reference: parse_string(&alias_pair[1]),
-                alias_name: parse_string(&alias_pair[0]),
-            }),
+            Value::String(reference) => {
+                result.push(PackageDependency { ident, reference, alias_name: String::new() });
+            }
+            alias @ Value::Array(_) => {
+                if let Some([alias_name, reference]) = into_pair(alias) {
+                    result.push(PackageDependency {
+                        ident,
+                        reference: into_string(reference),
+                        alias_name: into_string(alias_name),
+                    });
+                }
+            }
             _ => {}
         }
     }
     result
-}
-
-fn get_field<T: Default>(map: &JsonMap, key: &str, parse: fn(&Value) -> T) -> T {
-    map.get(key).map_or_else(T::default, parse)
 }
