@@ -161,3 +161,18 @@ TS2305, TS2339 and the rest).
 It is filed as a board task of its own rather than fixed here, because it belongs to the checker
 rather than to the daemon, file-set and performance work this note covers, and because a fix needs
 the same reference-first treatment as the other parity cases.
+
+
+## Correction: the extra diagnostic is the library set, not the checker
+
+The one-diagnostic difference above has a plain explanation, and the board task filed for it is wrong.
+The property in that assignment is declared in the standard library the project compiles against:
+
+- the reference build's own `lib/lib.dom.d.ts`: `crossOrigin: string | null;`
+- this build's bundled `libs/lib.dom.d.ts`: `crossOrigin: "anonymous" | "use-credentials" | null;`
+
+With the reference's declaration the assignment is legal, which is why the reference reports nothing;
+with this build's it is a TS2322, which is why this build reports one. That is the same kind of
+difference as the three bundled library files recorded earlier in this work — the library set this
+port carries, not resolution and not the checker. No checker work is owed for it, and the
+discrepancy in what the two arms typecheck is exactly the library text they read.
