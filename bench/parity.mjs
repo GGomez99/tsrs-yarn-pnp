@@ -90,6 +90,20 @@ for (const arm of arms) {
 console.log("target: " + target + " in " + root + ", " + alternations + " alternations, one arm at a time, RSS sampled every " + sampleMs + "ms\n");
 
 const results = { reference: [], tsrs: [] };
+// One unmeasured warm-up per arm, so a first-run effect (cold caches in either compiler) lands in
+// the warm-up instead of in round one: without it, a bimodal arm hides one of its modes behind the
+// median, which is what the five-alternation run of the 504-file workload exposed.
+for (const arm of arms) {
+    const warm = await measure(arm.binary);
+    console.log(
+        "warm-up " + arm.label.padEnd(9) +
+        (warm.killed
+            ? " KILLED by the system, no number to report"
+            : " wall " + warm.wallSeconds.toFixed(2) + "s" +
+              " peak " + warm.peakMiB.toFixed(0) + " MiB (not counted)"),
+    );
+}
+console.log("");
 for (let round = 0; round < alternations; round++) {
     const order = round % 2 === 0 ? arms : [...arms].reverse();
     for (const arm of order) {

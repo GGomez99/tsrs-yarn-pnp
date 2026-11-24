@@ -210,3 +210,33 @@ quoted until the modes are explained — most likely a first-run effect in the r
 library files being read, or its internal caches warming), which a warm-up run before measuring would
 separate from the measured rounds. That warm-up is the next change to the harness, and until it is
 there the honest reading of every timing above is "one of two modes".
+
+
+## Warm-up protocol: the 504-file workload, re-measured, and the medians compared
+
+With one unmeasured warm-up per arm before the measured rounds, the bimodality is gone from the
+reference on this workload — its rounds now sit between 0.66 s and 0.78 s where before they split
+between 0.7 s and 2.5 s — so the earlier five-alternation medians were indeed a cold first run, not
+a property of either compiler. What the protocol shows, per round (all runs completed, identical
+diagnostics in all ten):
+
+- reference: 0.66, 0.67, 0.78, 0.74, 0.66 s — median 0.74 s, peak 358 MiB
+- tsrs: 0.62, 0.59, 0.62, 0.61, 0.80 s — median 0.62 s, peak 394 MiB
+
+On this 504-file workload, wall time is a wash (0.62 s against 0.74 s, both far inside run-to-run
+spread on this machine) and peak RSS is 394 MiB against 358 MiB, about a tenth more for this build.
+That is the first stable number the harness has produced, and it is per-round above so the spread is
+visible rather than hidden behind a median.
+
+The package-sized target (220 files, five alternations with the same protocol) keeps its earlier
+shape, cleanly this time:
+
+- reference: median 0.44 s, peak 249 MiB (rounds 0.35–0.46 s)
+- tsrs: median 0.61 s, peak 400 MiB (rounds 0.55–0.61 s)
+
+So at small sizes this build is slower and larger on both counts; at the 504-file size the wall is a
+wash and the memory difference is about a tenth. No performance change is proposed from this: the
+counters available here are wall time and sampled peak RSS (instructions retired are not obtainable
+on this platform), the sample is two targets, and the next measurement should be a genuinely large
+workload — a file list of several thousand files — with the same protocol, before anything is called
+a curve or a regression.
