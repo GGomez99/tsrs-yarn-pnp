@@ -340,3 +340,39 @@ This is the fixed per-run cost the small targets showed: the manifest costs this
 times the memory and more than twice the instructions it costs the reference. It accounts for
 most of the package-sized gap (for example the 220-file package’s 400 against 249 MiB) and for
 the tiny root project’s 412 against 212 MiB. The manifest load is the first thing to profile.
+### Profile of the manifest load
+
+xctrace Time Profiler on a symbolized release build (`CARGO_PROFILE_RELEASE_DEBUG=true`,
+`CARGO_PROFILE_RELEASE_STRIP=false`), the empty file at the monorepo root, 298 samples:
+`tsrs_pnp::pnp::init_pnp_api` was 70.8% inclusive, and `tsrs_core::json::unmarshal` alone 42.3%.
+The inclusive split showed two loads of the manifest per run, one under the config host
+(`execute::parse_config_host`, 34.6%) and one under the compiler host (`init_pnp_project`, 36.2%).
+The reference reads it once per process (`tsc/cmd/tsc/sys.go`) and shares it. Within one load, the
+generic JSON tree (`JsonParser::parse_string`, UTF-8 decoding, allocator growth) dominated, with
+the payload extraction and the typed registry and trie build behind it. Everything else in this
+run was the bundled library check (about 19%).
+
+### Change 1: read the manifest once per compile (the reference’s shape)
+
+The CLI compile now reuses the manifest the config host already read, wrapping `fs` in the archive
+overlay for it (`pnp::pnp_project_for`). Before is the `pnp-v1` binary; after is the release build
+with the change. Exact kernel numbers from `/usr/bin/time -l`, one warm-up each, alternating rounds:
+
+| target | round | before: wall / peak RSS / instructions | after: wall / peak RSS / instructions |
+| --- | --- | --- | --- |
+| empty file at the root | 1 | 0.48 s / 311 MiB / 6.53 G | 0.26 s / 233 MiB / 3.67 G |
+| | 2 | 0.46 s / 311 MiB / 6.52 G | 0.26 s / 233 MiB / 3.67 G |
+| | 3 | 0.45 s / 308 MiB / 6.52 G | 0.25 s / 233 MiB / 3.68 G |
+| 220-file package | 1 | 0.57 s / 401 MiB / 8.57 G | 0.36 s / 308 MiB / 5.69 G |
+| | 2 | 0.55 s / 401 MiB / 8.58 G | 0.39 s / 321 MiB / 5.71 G |
+| | 3 | 0.73 s / 416 MiB / 8.56 G | 0.39 s / 319 MiB / 5.76 G |
+| 2,536-file workload | 1 | 1.62 s / 947 MiB / 35.82 G | 1.68 s / 843 MiB / 33.12 G |
+| | 2 | 1.75 s / 935 MiB / 35.79 G | 1.61 s / 828 MiB / 32.94 G |
+| | 3 | 1.81 s / 960 MiB / 35.86 G | 1.63 s / 856 MiB / 32.97 G |
+
+Diagnostics were identical in every round (0, 0 and 14,641). The second parse cost about 2.9 G
+instructions and about 80–100 MiB of peak on every target, so removing it helps all three, the
+large workload included. This is a PnP-path win, not an engine one: the work removed is a manifest
+parse. Behavior: the four PnP cases pass 4/4 in every baseline group, tsrs_pnp (14), tsrs_vfs
+(101), tsrs_module (40) and tsrs_project (150) pass, and `tools/regressions.sh` passes 57 with
+none failing.

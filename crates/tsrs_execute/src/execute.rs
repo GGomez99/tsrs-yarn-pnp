@@ -364,6 +364,7 @@ fn tsc_compilation(
     if config_for_compilation.compiler_options().unwrap().is_incremental() {
         return perform_incremental_compilation(
             sys,
+            host.pnp_api.clone(),
             config_for_compilation,
             &report_diagnostic,
             format_diagnostic.as_ref(),
@@ -375,6 +376,7 @@ fn tsc_compilation(
     }
     perform_compilation(
         sys,
+        host.pnp_api.clone(),
         config_for_compilation,
         &report_diagnostic,
         format_diagnostic.as_ref(),
@@ -416,8 +418,25 @@ fn start_tracing_if_needed(sys: &dyn System, config: &ParsedCommandLine) {
     sys.write("Warning: Failed to start tracing: --generateTrace is not supported by tsrs\n");
 }
 
+/// The file system and manifest a compilation runs with: the manifest the config host already
+/// read, with `fs` wrapped in its archive overlay, or the system's `fs` when no manifest covers the
+/// project. Reading it again here would parse the whole manifest a second time per run.
+fn compile_fs(
+    sys: &'static dyn System,
+    pnp_api: Option<Arc<PnpApi>>,
+) -> (Arc<dyn FS>, Option<Arc<PnpApi>>) {
+    match pnp_api {
+        Some(pnp_api) => {
+            let (fs, pnp_api) = tsrs_pnp::pnp::pnp_project_for(sys.fs(), pnp_api);
+            (fs, Some(pnp_api))
+        }
+        None => (sys.fs(), None),
+    }
+}
+
 fn perform_compilation(
     sys: &'static dyn System,
+    pnp_api: Option<Arc<PnpApi>>,
     config: P<ParsedCommandLine>,
     report_diagnostic: &tsc::DiagnosticReporter,
     format_diagnostic: Option<&tsc::DiagnosticFormatter>,
@@ -433,10 +452,7 @@ fn perform_compilation(
         host: content_mapper_host.clone(),
         project: content_mapper_project.clone(),
     };
-    let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(sys.fs(), sys.get_current_directory()) {
-        Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
-        None => (sys.fs(), None),
-    };
+    let (fs, pnp_api) = compile_fs(sys, pnp_api);
     let host = new_cached_fs_compiler_host_with_pnp_api(
         sys.get_current_directory(),
         fs,
@@ -509,6 +525,7 @@ fn perform_compilation(
 // tsc.go:308
 fn perform_incremental_compilation(
     sys: &'static dyn System,
+    pnp_api: Option<Arc<PnpApi>>,
     config: P<ParsedCommandLine>,
     report_diagnostic: &tsc::DiagnosticReporter,
     format_diagnostic: Option<&tsc::DiagnosticFormatter>,
@@ -524,10 +541,7 @@ fn perform_incremental_compilation(
         host: content_mapper_host.clone(),
         project: content_mapper_project.clone(),
     };
-    let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(sys.fs(), sys.get_current_directory()) {
-        Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
-        None => (sys.fs(), None),
-    };
+    let (fs, pnp_api) = compile_fs(sys, pnp_api);
     let host = new_cached_fs_compiler_host_with_pnp_api(
         sys.get_current_directory(),
         fs,
