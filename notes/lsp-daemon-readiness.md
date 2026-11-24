@@ -173,3 +173,15 @@ $ <this build>/target/debug/tsrs --noEmit -p <the same package>
 
 The private checkout was byte-identical before and after every one of these runs, and nothing was
 committed there.
+
+## The pin’s honest status
+
+The Reviewer’s revert test showed the CLI guard test guards the configuration, not the fix: the
+fix’s discriminating pin would need a test that drives the daemon session’s loader. That pin does
+not exist yet. Replaying the daemon’s traffic against the built binary on the fixture hangs in the
+frame loop: the initialized exchange, didOpen and the configuration answer complete, then a
+diagnostic request goes unanswered — in the Rust test and in a Python driver alike, and the armed
+session’s own captured transcript was not byte-replayable. What exists is the CLI configuration
+guard, whose comment now says exactly what it tests, and the end-to-end armed session recorded
+above, which passed with the fix and failed with the unfixed build’s empty command line. The
+daemon-traffic pin remains open.
