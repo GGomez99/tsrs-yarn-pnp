@@ -16,7 +16,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -77,9 +78,9 @@ const measure = (binary) => new Promise((done) => {
 });
 
 const arms = [
-    { label: "reference", binary: go },
-    { label: "tsrs", binary: rust },
-].map((arm) => ({ ...arm, identity: identity(resolve(arm.binary)) }));
+    { label: "reference", binary: resolve(go) },
+    { label: "tsrs", binary: resolve(join(fileURLToPath(new URL("..", import.meta.url))), rust) },
+].map((arm) => ({ ...arm, identity: identity(arm.binary) }));
 if (arms[0].identity.digest === arms[1].identity.digest) {
     console.error("the two arms are the same binary; refusing to compare a file with itself");
     process.exit(2);
