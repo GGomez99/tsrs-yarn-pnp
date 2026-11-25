@@ -1,9 +1,12 @@
 #!/usr/bin/env node
-// Serialized parity measurement for two compiler binaries on one target.
+// Serialized parity measurement for compiler binaries on one target.
 //
-//   node bench/parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations 3] [--sample-ms 25]
+//   node bench/parity.mjs --go <binary> --rust <binary> [--base <binary>] --root <dir> --target <path>
+//                         [--alternations 3] [--sample-ms 25] [--sample]
 //
-// Runs the arms one at a time, alternating which goes first, after one unmeasured warm-up per arm.
+// --base adds a third arm, an earlier tsrs build, so a before/after and the comparison with the
+// reference share one session's machine conditions. Runs the arms one at a time after one
+// unmeasured warm-up per arm, rotating which arm goes first each round.
 //
 // On macOS each run goes through /usr/bin/time -l, which reports the kernel's exact maximum
 // resident set size and the instructions the process retired. (The kills once blamed on that
@@ -24,13 +27,14 @@ const option = (name, fallback) => {
 };
 const go = option("go");
 const rust = option("rust");
+const base = option("base");
 const root = option("root");
 const target = option("target");
 const alternations = Number(option("alternations", "3"));
 const sampleMs = Number(option("sample-ms", "25"));
 const exact = !args.includes("--sample") && process.platform === "darwin" && existsSync("/usr/bin/time");
 if (!go || !rust || !root || !target) {
-    console.error("usage: parity.mjs --go <binary> --rust <binary> --root <dir> --target <path> [--alternations N] [--sample-ms N]");
+    console.error("usage: parity.mjs --go <binary> --rust <binary> [--base <binary>] --root <dir> --target <path> [--alternations N] [--sample-ms N] [--sample]");
     process.exit(2);
 }
 
@@ -85,12 +89,14 @@ const measure = (binary) => new Promise((done) => {
     });
 });
 
+const repository = fileURLToPath(new URL("..", import.meta.url));
 const arms = [
     { label: "reference", binary: resolve(go) },
-    { label: "tsrs", binary: resolve(join(fileURLToPath(new URL("..", import.meta.url))), rust) },
+    ...(base ? [{ label: "base", binary: resolve(join(repository), base) }] : []),
+    { label: "tsrs", binary: resolve(join(repository), rust) },
 ].map((arm) => ({ ...arm, identity: identity(arm.binary) }));
-if (arms[0].identity.digest === arms[1].identity.digest) {
-    console.error("the two arms are the same binary; refusing to compare a file with itself");
+if (new Set(arms.map((arm) => arm.identity.digest)).size !== arms.length) {
+    console.error("two arms are the same binary; refusing to compare a file with itself");
     process.exit(2);
 }
 for (const arm of arms) {
@@ -101,7 +107,7 @@ const instructions = (run) => (Number.isNaN(run.instructions) ? "" : " instr " +
 console.log("target: " + target + " in " + root + ", " + alternations + " alternations, one arm at a time, " +
     (exact ? "peak RSS and instructions from /usr/bin/time -l" : "RSS sampled every " + sampleMs + "ms") + "\n");
 
-const results = { reference: [], tsrs: [] };
+const results = Object.fromEntries(arms.map((arm) => [arm.label, []]));
 // One unmeasured warm-up per arm, so a first-run effect (cold caches in either compiler) lands in
 // the warm-up instead of in round one: without it, a bimodal arm hides one of its modes behind the
 // median, which is what the five-alternation run of the 504-file workload exposed.
@@ -117,7 +123,7 @@ for (const arm of arms) {
 }
 console.log("");
 for (let round = 0; round < alternations; round++) {
-    const order = round % 2 === 0 ? arms : [...arms].reverse();
+    const order = [...arms.slice(round % arms.length), ...arms.slice(0, round % arms.length)];
     for (const arm of order) {
         const result = await measure(arm.binary);
         results[arm.label].push(result);
@@ -150,16 +156,11 @@ for (const arm of arms) {
     );
 }
 const counts = arms.map((arm) => results[arm.label].filter((run) => !run.killed).map((run) => run.diagnostics).join(","));
-if (counts[0] === counts[1]) {
-    console.log("\ndiagnostics per measured run match between arms");
-} else {
-    console.log("\ndiagnostics per run DIFFER between arms — inspect before drawing any conclusion");
-    for (const arm of arms) {
-        for (const run of results[arm.label]) {
-            if (run.stderrTail) {
-                console.log("  " + arm.label + ": " + run.stderrTail);
-            }
-        }
+console.log("");
+for (let i = 0; i < arms.length; i++) {
+    for (let j = i + 1; j < arms.length; j++) {
+        console.log("diagnostics per measured run " + arms[i].label + " vs " + arms[j].label + ": " +
+            (counts[i] === counts[j] ? "match" : "DIFFER (" + counts[i] + " vs " + counts[j] + ") — inspect before drawing any conclusion"));
     }
 }
 console.log(exact
