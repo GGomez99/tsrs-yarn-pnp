@@ -488,3 +488,99 @@ load first and archive reads second.
 - What remains of the small targets’ extra peak is the generic JSON tree itself, built once (the
   reference builds the same shape). Going below it would mean deserializing straight into the
   typed registry, which changes the reader’s shape away from the reference’s; it is not attempted.
+## v1 against v2 against the reference, one session (2026-11-25)
+
+All three arms measured together on the same five targets as the final table above, from the
+monorepo root with the same flags: `node bench/parity.mjs --go <reference> --base <v1> --rust <v2>
+--root <monorepo root> --target <target> --alternations 3`, with exact counters from
+`/usr/bin/time -l`, one unmeasured warm-up per arm and three measured rounds per arm. Each round
+rotates which arm goes first, and everything runs one process at a time (07:46–07:47 UTC).
+
+- v1: the saved checkpoint, tag `pnp-v1` (commit 82c53775), release profile, sha256
+  `93baa08fde50f69e080762fdffb705742530ce64312a649277b8e6f6276f7a57`.
+- v2: this branch’s release build at 24dd4da5 (the product code is as of 957eb546, changes 1–3),
+  same profile, sha256 `d51b83ad1c15acaab41ef750ce77a78490ff87e68582fcd8008382d835d83400`.
+- Reference: the Go build with Yarn PnP support that the checkout’s tooling resolves (version
+  string 7.1.0-dev), sha256 `37e415ac01ab4d64ac1d2b8b599349de6e1da9a886b3996de4ea2797437b864c`,
+  run from a byte-identical copy outside the checkout.
+
+Medians over the three rounds. A change is marked **(wash)** when the two arms’ per-round ranges
+overlap, that is, when the run-to-run spread is as large as the difference.
+
+| target | metric | v1 | v2 | Go | v1 → v2 | v2 vs Go |
+| --- | --- | --- | --- | --- | --- | --- |
+| one small package | wall | 0.71 s | 0.44 s | 0.36 s | -38% (wash) | +22% (wash) |
+|  | peak | 359 MiB | 230 MiB | 199 MiB | -36% | +16% |
+|  | instr | 7.20 G | 3.82 G | 5.81 G | -47% | -34% |
+| root project | wall | 0.65 s | 0.47 s | 0.46 s | -28% | +2% (wash) |
+|  | peak | 440 MiB | 270 MiB | 248 MiB | -39% | +9% |
+|  | instr | 8.61 G | 4.71 G | 7.53 G | -45% | -37% |
+| 165-file package | wall | 0.60 s | 0.36 s | 0.46 s | -40% | -22% |
+|  | peak | 403 MiB | 274 MiB | 286 MiB | -32% | -4% |
+|  | instr | 8.72 G | 5.01 G | 8.88 G | -43% | -44% |
+| 220-file package | wall | 0.58 s | 0.37 s | 0.45 s | -36% | -18% (wash) |
+|  | peak | 402 MiB | 269 MiB | 268 MiB | -33% | +0% (wash) |
+|  | instr | 8.43 G | 5.00 G | 8.53 G | -41% | -41% |
+| 2,536-file workload | wall | 1.62 s | 1.42 s | 3.03 s | -12% | -53% |
+|  | peak | 942 MiB | 841 MiB | 1702 MiB | -11% | -51% |
+|  | instr | 36.12 G | 30.10 G | 88.32 G | -17% | -66% |
+
+Diagnostics: v1 and v2 matched each other exactly in every round on all five targets (0 on the
+packages, 14,641 on the large workload). The reference matched both on every package target and
+differs on the large workload only by its known three library-text diagnostics (14,638).
+
+Reading it:
+
+- **v1 → v2.** Instructions fall 41–47% on the package targets and 17% on the large workload, and
+  peak memory falls 32–39% on the packages and 11% on the large workload, none of it a wash. Wall
+  time falls 28–40% on the packages except the smallest, where v2’s first round (0.84 s) overlaps
+  v1’s range, so that one is a wash, and 12% on the large workload.
+- **v2 against the reference.** v2 retires 34–66% fewer instructions on every target. Wall time is
+  lower on the 165-file package (−22%) and the large workload (−53%); on the other three the
+  spread is as large as the difference, so those are a wash. Peak memory is lower on the 165-file
+  package (−4%) and the large workload (−51%), a wash on the 220-file package, and higher on the
+  root project (+9%) and the smallest package (+16%).
+
+Per-round values (wall / peak RSS / instructions):
+
+**one small package**
+
+- v1: 0.71 s / 359 MiB / 7.20 G; 0.83 s / 359 MiB / 7.25 G; 0.54 s / 357 MiB / 7.18 G (errors 0)
+- v2: 0.84 s / 232 MiB / 3.87 G; 0.44 s / 230 MiB / 3.82 G; 0.32 s / 229 MiB / 3.79 G (errors 0)
+- Go: 0.36 s / 199 MiB / 5.56 G; 0.38 s / 201 MiB / 5.93 G; 0.36 s / 199 MiB / 5.81 G (errors 0)
+
+****
+
+
+**root project**
+
+- v1: 0.61 s / 440 MiB / 8.59 G; 0.92 s / 412 MiB / 8.61 G; 0.65 s / 449 MiB / 8.63 G (errors 0)
+- v2: 0.38 s / 270 MiB / 4.68 G; 0.57 s / 268 MiB / 4.73 G; 0.47 s / 272 MiB / 4.71 G (errors 0)
+- Go: 0.41 s / 248 MiB / 7.53 G; 0.57 s / 247 MiB / 7.70 G; 0.46 s / 248 MiB / 7.49 G (errors 0)
+
+****
+
+
+**165-file package**
+
+- v1: 0.59 s / 399 MiB / 8.68 G; 0.60 s / 407 MiB / 8.77 G; 0.66 s / 403 MiB / 8.72 G (errors 0)
+- v2: 0.36 s / 274 MiB / 5.01 G; 0.36 s / 276 MiB / 5.07 G; 0.34 s / 274 MiB / 4.91 G (errors 0)
+- Go: 0.45 s / 283 MiB / 9.06 G; 0.46 s / 286 MiB / 8.73 G; 0.47 s / 286 MiB / 8.88 G (errors 0)
+
+****
+
+
+**220-file package**
+
+- v1: 0.58 s / 387 MiB / 8.43 G; 0.59 s / 404 MiB / 8.60 G; 0.56 s / 402 MiB / 8.41 G (errors 0)
+- v2: 0.47 s / 272 MiB / 5.02 G; 0.36 s / 269 MiB / 5.00 G; 0.37 s / 269 MiB / 4.88 G (errors 0)
+- Go: 0.45 s / 268 MiB / 8.97 G; 0.52 s / 268 MiB / 8.53 G; 0.45 s / 274 MiB / 8.42 G (errors 0)
+
+****
+
+
+**2,536-file workload**
+
+- v1: 1.62 s / 927 MiB / 36.12 G; 1.67 s / 942 MiB / 35.87 G; 1.62 s / 950 MiB / 36.41 G (errors 14641)
+- v2: 1.45 s / 841 MiB / 30.67 G; 1.33 s / 845 MiB / 29.97 G; 1.42 s / 839 MiB / 30.10 G (errors 14641)
+- Go: 3.75 s / 1698 MiB / 88.32 G; 2.90 s / 1841 MiB / 88.43 G; 3.03 s / 1702 MiB / 87.38 G (errors 14638)
