@@ -1,6 +1,12 @@
-use tsrs_api::Session;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
+use tsrs_api::Session;
 use tsrs_api::{Handler, Response};
+use tsrs_api_transport::CallbackConfig;
 use tsrs_cli::api::*;
 use tsrs_core::json::{self, Value};
 
@@ -31,7 +37,35 @@ fn api_flags() {
     assert!(f.is_async && !f.case_sensitive);
     assert_eq!(f.cwd, "/x");
     assert_eq!(f.callbacks, vec!["readFile", "fileExists"]);
+
+    for spelling in [
+        vec!["--callbacks=readFile"],
+        vec!["--callbacks", "readFile"],
+        vec!["-callbacks=readFile"],
+        vec!["-callbacks", "readFile"],
+    ] {
+        let args: Vec<String> = spelling.into_iter().map(str::to_string).collect();
+        let parsed = parse_api_flags(&args).unwrap();
+        assert_eq!(parsed.callbacks, vec!["readFile"], "args={args:?}");
+    }
+
+    let with_flag_like_cwd =
+        parse_api_flags(&["--cwd".into(), "--useCaseSensitiveFileNames".into()]).unwrap();
+    assert_eq!(
+        with_flag_like_cwd.case_sensitive,
+        tsrs_vfs::osvfs::fs().use_case_sensitive_file_names()
+    );
+
     assert!(parse_api_flags(&["--nope".into()]).is_err());
+    assert!(CallbackConfig::parse(&["unknownCallback"]).is_err());
+}
+
+#[test]
+fn api_session_normalizes_cwd() {
+    let flags = parse_api_flags(&["--async".into(), "--cwd".into(), "/x/y/".into()]).unwrap();
+    let (session, _) = new_api_session(&flags).unwrap();
+    let init = call(&session, "initialize", "null");
+    assert_eq!(get(&init, "currentDirectory"), &Value::String("/x/y".to_string()));
 }
 
 #[test]
@@ -306,5 +340,226 @@ fn build_orchestrator_builds_references_and_cleans() {
     assert!(
         s.handle_request("build", format!("{{\"buildOrchestratorID\":{id}}}").as_bytes()).is_err()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct AsyncApiClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    frames: Receiver<String>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+    next_id: u64,
+}
+
+impl AsyncApiClient {
+    fn start(dir: &Path, extra_args: &[&str]) -> AsyncApiClient {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+            .args(["--api", "--async", "--cwd"])
+            .arg(dir)
+            .args(extra_args)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr_pipe.read_to_string(&mut buf);
+            buf
+        });
+        let (tx, frames) = channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    if stdout.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length:") {
+                        length = value.trim().parse::<usize>().ok();
+                    }
+                }
+                let Some(len) = length else {
+                    return;
+                };
+                let mut body = vec![0u8; len];
+                if stdout.read_exact(&mut body).is_err() {
+                    return;
+                }
+                if tx.send(String::from_utf8_lossy(&body).into_owned()).is_err() {
+                    return;
+                }
+            }
+        });
+        AsyncApiClient { child, stdin: Some(stdin), frames, stderr: Some(stderr), next_id: 0 }
+    }
+
+    fn write_frame(&mut self, body: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin already closed");
+        write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        params: Option<&str>,
+        mut on_callback: impl FnMut(&str, &Value) -> String,
+    ) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let params = params.map_or_else(String::new, |p| format!(r#","params":{p}"#));
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}"{params}}}"#);
+        self.write_frame(&body);
+
+        loop {
+            let frame = self
+                .frames
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("no response to `{method}`"));
+            let msg = json::unmarshal(&frame).unwrap_or_else(|e| panic!("bad frame {frame}: {e}"));
+            if let Value::String(cb_method) = get(&msg, "method") {
+                let cb_id = json::marshal(get(&msg, "id")).unwrap();
+                let cb_result = on_callback(cb_method, get(&msg, "params"));
+                let reply = format!(r#"{{"jsonrpc":"2.0","id":{cb_id},"result":{cb_result}}}"#);
+                self.write_frame(&reply);
+                continue;
+            }
+            if json::marshal(get(&msg, "id")).ok().as_deref() == Some(id.to_string().as_str()) {
+                assert_eq!(get(&msg, "error"), &Value::Null, "{method} error: {frame}");
+                return get(&msg, "result").clone();
+            }
+        }
+    }
+
+    fn close(mut self) -> (ExitStatus, String) {
+        drop(self.stdin.take());
+        let status = self.child.wait().unwrap();
+        let stderr = self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        (status, stderr)
+    }
+}
+
+impl Drop for AsyncApiClient {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn first_project_options(snapshot: &Value) -> &Value {
+    let Value::Array(projects) = get(snapshot, "projects") else {
+        panic!("expected projects array: {snapshot:?}");
+    };
+    assert_eq!(projects.len(), 1, "expected 1 project: {snapshot:?}");
+    get(get(&projects[0], "parsedCommandLine"), "options")
+}
+
+#[test]
+fn api_async_callbacks_read_file_rewrites_tsconfig() {
+    let dir = std::env::temp_dir().join(format!("tsrs-api-cb-readfile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let tsconfig = r#"{"compilerOptions":{"strict":true,"noEmit":true},"include":["*.ts"]}"#;
+    std::fs::write(dir.join("tsconfig.json"), tsconfig).unwrap();
+    std::fs::write(dir.join("index.ts"), "export const answer: number = 42;\n").unwrap();
+
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let config_path = format!("{root}/tsconfig.json");
+    let rewritten = r#"{"compilerOptions":{"strict":true,"noEmit":true,"disableSourceOfProjectReferenceRedirect":true},"include":["*.ts"]}"#;
+    let rewritten_json = json::marshal(&Value::String(rewritten.to_string())).unwrap();
+
+    for extra_args in [
+        &["--callbacks=readFile"][..],
+        &["--callbacks", "readFile"][..],
+        &["-callbacks=readFile"][..],
+        &["-callbacks", "readFile"][..],
+    ] {
+        let mut client = AsyncApiClient::start(&dir, extra_args);
+        let init = client.call("initialize", None, |m, _| panic!("unexpected callback {m}"));
+        assert_eq!(get(&init, "currentDirectory"), &Value::String(root.clone()));
+
+        let mut read_paths = Vec::new();
+        let open_params = format!(r#"{{"openProjects":["{config_path}"]}}"#);
+        let snapshot = client.call("createSnapshot", Some(&open_params), |method, params| {
+            assert_eq!(method, "readFile");
+            let Value::String(path) = params else {
+                panic!("expected string path param, got {params:?}");
+            };
+            read_paths.push(path.clone());
+            if path.ends_with("/tsconfig.json") {
+                format!(r#"{{"kind":"value","value":{rewritten_json}}}"#)
+            } else {
+                r#"{"kind":"useOS"}"#.to_string()
+            }
+        });
+
+        assert!(
+            read_paths.iter().any(|p| p.ends_with("/tsconfig.json")),
+            "readFile callback was not invoked for tsconfig.json (args={extra_args:?}, paths={read_paths:?})"
+        );
+        let options = first_project_options(&snapshot);
+        assert_eq!(
+            get(options, "disableSourceOfProjectReferenceRedirect"),
+            &Value::Bool(true),
+            "rewritten tsconfig option missing (args={extra_args:?}): {snapshot:?}"
+        );
+
+        let pong = client.call("ping", None, |m, _| panic!("unexpected callback {m}"));
+        assert_eq!(pong, Value::String("pong".to_string()));
+
+        let (status, stderr) = client.close();
+        assert!(status.success(), "args={extra_args:?} status={status} stderr={stderr}");
+        assert!(stderr.is_empty(), "args={extra_args:?} stderr={stderr}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_async_without_callbacks_reads_disk_tsconfig() {
+    let dir = std::env::temp_dir().join(format!("tsrs-api-no-cb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"noEmit":true},"include":["*.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("index.ts"), "export const answer: number = 42;\n").unwrap();
+
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let config_path = format!("{root}/tsconfig.json");
+    let mut client = AsyncApiClient::start(&dir, &[]);
+
+    let init = client.call("initialize", None, |m, _| panic!("unexpected callback {m}"));
+    assert_eq!(get(&init, "currentDirectory"), &Value::String(root));
+
+    let open_params = format!(r#"{{"openProjects":["{config_path}"]}}"#);
+    let snapshot = client.call("createSnapshot", Some(&open_params), |m, _| {
+        panic!("unexpected callback without --callbacks: {m}")
+    });
+    let options = first_project_options(&snapshot);
+    assert_eq!(get(options, "disableSourceOfProjectReferenceRedirect"), &Value::Null);
+
+    let pong = client.call("ping", None, |m, _| panic!("unexpected callback {m}"));
+    assert_eq!(pong, Value::String("pong".to_string()));
+
+    let (status, stderr) = client.close();
+    assert!(status.success(), "status={status} stderr={stderr}");
+    assert!(stderr.is_empty(), "stderr={stderr}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

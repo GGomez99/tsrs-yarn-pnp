@@ -190,7 +190,11 @@ impl FlagSet {
     }
 
     pub(crate) fn bool(&mut self, name: &'static str, usage: &'static str) {
-        self.flags.push(FlagDef { name, usage, value: FlagValue::Bool(false) });
+        self.bool_default(name, false, usage);
+    }
+
+    pub(crate) fn bool_default(&mut self, name: &'static str, default: bool, usage: &'static str) {
+        self.flags.push(FlagDef { name, usage, value: FlagValue::Bool(default) });
     }
 
     pub(crate) fn string(&mut self, name: &'static str, usage: &'static str) {

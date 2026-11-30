@@ -14,11 +14,17 @@ fn try_rooted_path_from_absolute(path: &str) -> Option<String> {
     Some(ensure_rooted_path_root_separator(get_normalized_absolute_path(path, "")))
 }
 
-fn ensure_rooted_path_root_separator(mut path: String) -> String {
+pub fn ensure_rooted_path_root_separator(mut path: String) -> String {
     if get_root_length(&path) == path.len() && !has_trailing_directory_separator(&path) {
         path.push('/');
     }
     path
+}
+
+// rooted_path.go:29 `ToRootedPath`. Unlike `resolve_path`, it removes a trailing separator, and a path that is only
+// a root ends with one (`C:` becomes `C:/`).
+pub fn to_rooted_path(path: &str, current_directory: &str) -> String {
+    ensure_rooted_path_root_separator(get_normalized_absolute_path(path, current_directory))
 }
 
 fn has_rooted_url_suffix(path: &str) -> bool {
