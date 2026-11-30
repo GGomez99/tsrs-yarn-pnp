@@ -78,6 +78,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn shared_pnp_api(&self) -> Option<Arc<PnpApi>> {
+        self.pnp_api.clone()
+    }
+
     // snapshot.go:62
     pub(crate) fn content_mapper_watch_state(&self) -> (Vec<String>, Arc<Set<Path>>) {
         self.content_mapper_watch_state

@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 tsrs_core.workspace = true
 tsrs_vfs.workspace = true
+tsrs_pnp.workspace = true
 tsrs_compiler.workspace = true
 tsrs_lsp.workspace = true
 tsrs_api.workspace = true
@@ -27,6 +28,9 @@ tsrs_contentmapper.workspace = true
 tsrs_lint.workspace = true
 mimalloc-safe.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
 
 [features]
 noembed = ["tsrs_vfs/noembed"]

@@ -264,6 +264,10 @@ impl SnapshotHost {
         Arc::clone(&self.fs)
     }
 
+    pub fn shared_pnp_api(&self) -> Option<Arc<PnpApi>> {
+        self.pnp_api.clone()
+    }
+
     // snapshothost.go:184
     pub fn fs(&self) -> &dyn FS {
         &*self.fs

@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -558,6 +558,123 @@ fn api_async_without_callbacks_reads_disk_tsconfig() {
     assert_eq!(pong, Value::String("pong".to_string()));
 
     let (status, stderr) = client.close();
+    assert!(status.success(), "status={status} stderr={stderr}");
+    assert!(stderr.is_empty(), "stderr={stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (path, contents) in files {
+        writer.start_file(path, opts).unwrap();
+        writer.write_all(contents).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn api_async_callbacks_read_file_with_yarn_pnp() {
+    let dir = std::env::temp_dir().join(format!("tsrs-api-pnp-cb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".yarn/cache")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+
+    let manifest = concat!(
+        "const RAW_RUNTIME_STATE = '",
+        r#"{"dependencyTreeRoots":[{"name":"app","reference":"workspace:."}],"enableTopLevelFallback":false,"fallbackPool":[],"fallbackExclusionList":[],"packageRegistryData":[["",[["",{"packageLocation":"./","packageDependencies":[["pkg","npm:1.0.0"]],"linkType":"SOFT"}]]],["pkg",[["npm:1.0.0",{"packageLocation":"./.yarn/cache/pkg.zip/node_modules/pkg/","packageDependencies":[],"linkType":"HARD"}]]]]}"#,
+        "';\n"
+    );
+    std::fs::write(dir.join(".pnp.cjs"), manifest).unwrap();
+    std::fs::write(
+        dir.join(".yarn/cache/pkg.zip"),
+        zip_bytes(&[
+            ("node_modules/pkg/package.json", br#"{"name":"pkg","types":"index.d.ts"}"#),
+            ("node_modules/pkg/index.d.ts", b"export declare const fromZip: string;\n"),
+        ]),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"noEmit":true,"moduleResolution":"bundler"},"include":["*.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("index.ts"),
+        "import { fromZip } from 'pkg';\nexport const ok: string = fromZip;\nexport const bad: number = fromZip;\n",
+    )
+    .unwrap();
+
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let config_path = format!("{root}/tsconfig.json");
+    let index_path = format!("{root}/index.ts");
+    let rewritten = r#"{"compilerOptions":{"strict":true,"noEmit":true,"moduleResolution":"bundler","disableSourceOfProjectReferenceRedirect":true},"include":["*.ts"]}"#;
+    let rewritten_json = json::marshal(&Value::String(rewritten.to_string())).unwrap();
+
+    let mut client = AsyncApiClient::start(&dir, &["--callbacks=readFile"]);
+    let init = client.call("initialize", None, |m, _| panic!("unexpected callback {m}"));
+    assert_eq!(get(&init, "currentDirectory"), &Value::String(root.clone()));
+
+    let mut read_paths = Vec::new();
+    let open_params = format!(r#"{{"openProjects":["{config_path}"]}}"#);
+    let snapshot = client.call("createSnapshot", Some(&open_params), |method, params| {
+        assert_eq!(method, "readFile");
+        let Value::String(path) = params else {
+            panic!("expected string path param, got {params:?}");
+        };
+        read_paths.push(path.clone());
+        if path.ends_with("/tsconfig.json") {
+            format!(r#"{{"kind":"value","value":{rewritten_json}}}"#)
+        } else {
+            r#"{"kind":"useOS"}"#.to_string()
+        }
+    });
+    assert!(
+        read_paths.iter().any(|p| p.ends_with("/tsconfig.json")),
+        "readFile callback was not invoked for tsconfig.json: {read_paths:?}"
+    );
+    let options = first_project_options(&snapshot);
+    assert_eq!(
+        get(options, "disableSourceOfProjectReferenceRedirect"),
+        &Value::Bool(true),
+        "rewritten tsconfig option missing: {snapshot:?}"
+    );
+
+    let snap_id = json::marshal(get(&snapshot, "snapshot")).unwrap();
+    let project_id = match get(&snapshot, "projects") {
+        Value::Array(projects) => json::marshal(get(&projects[0], "id")).unwrap(),
+        other => panic!("expected projects array: {other:?}"),
+    };
+    let diag_params = format!(
+        r#"{{"snapshot":{snap_id},"project":{project_id},"files":["{index_path}"]}}"#
+    );
+    let diagnostics = client.call("getSemanticDiagnostics", Some(&diag_params), |method, _| {
+        assert_eq!(method, "readFile");
+        r#"{"kind":"useOS"}"#.to_string()
+    });
+    let Value::Array(diags) = diagnostics else {
+        panic!("expected diagnostics array: {diagnostics:?}");
+    };
+    let codes: Vec<f64> = diags
+        .iter()
+        .map(|d| match get(d, "code") {
+            Value::Number(n) => *n,
+            other => panic!("expected numeric diagnostic code, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(codes, vec![2322.0], "expected only TS2322 from zipped PnP types: {diags:?}");
+
+    let (status, stderr) = client.close();
+    assert!(status.success(), "status={status} stderr={stderr}");
+    assert!(stderr.is_empty(), "stderr={stderr}");
+
+    // fileExists callbacks must also not fire during PnP startup before the connection is live.
+    let mut file_exists_client = AsyncApiClient::start(&dir, &["--callbacks=fileExists"]);
+    let init = file_exists_client.call("initialize", None, |m, _| panic!("unexpected callback {m}"));
+    assert_eq!(get(&init, "currentDirectory"), &Value::String(root));
+    let (status, stderr) = file_exists_client.close();
     assert!(status.success(), "status={status} stderr={stderr}");
     assert!(stderr.is_empty(), "stderr={stderr}");
 

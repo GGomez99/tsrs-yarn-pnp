@@ -135,11 +135,21 @@ impl Session {
     pub fn new(options: SessionOptions) -> Arc<Session> {
         // A project Yarn installed with Plug'n'Play resolves through its manifest, and the packages
         // the manifest points at are read out of their archives; everything else keeps `options.fs`.
-        let (fs, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(Arc::clone(&options.fs), &options.cwd)
-        {
-            Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
-            None => (Arc::clone(&options.fs), None),
-        };
+        let (fs, pnp_api) =
+            match tsrs_pnp::pnp::init_pnp_project(Arc::clone(&options.fs), &options.cwd) {
+                Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
+                None => (Arc::clone(&options.fs), None),
+            };
+        let options = SessionOptions { fs, ..options };
+        Self::new_with_pnp(options, pnp_api)
+    }
+
+    /// Standalone session with a pre-resolved Yarn Plug'n'Play API (or `None` when the caller
+    /// already probed its underlying OS filesystem before wrapping it in a callback filesystem).
+    pub fn new_with_pnp(
+        options: SessionOptions,
+        pnp_api: Option<Arc<tsrs_pnp::pnpapi::PnpApi>>,
+    ) -> Arc<Session> {
         let init = tsrs_project::SessionInit {
             background_ctx: Context::background(),
             options: Arc::new(tsrs_project::SessionOptions {
@@ -155,7 +165,7 @@ impl Session {
                 debounce_delay: std::time::Duration::ZERO,
                 checker_pool_options: tsrs_project::CheckerPoolOptions::default(),
             }),
-            fs,
+            fs: options.fs,
             pnp_api,
             client: None,
             logger: None,

@@ -602,18 +602,20 @@ impl Session {
             Box::new(SharedResolver(r))
         } else {
             let mut extra_extensions = Vec::new();
-            let fs: Arc<dyn FS> = if snapshot != 0 {
+            let (fs, pnp_api): (Arc<dyn FS>, Option<Arc<PnpApi>>) = if snapshot != 0 {
                 let sd = self.snapshot_data(snapshot)?;
                 let fs = sd.snapshot.fs();
                 extra_extensions = sd.snapshot.content_mapper_extensions();
+                let pnp_api = if sd.file_system.is_some() {
+                    tsrs_pnp::pnp::init_pnp_api(Arc::clone(&fs), &cwd).map(Arc::new)
+                } else {
+                    sd.snapshot.shared_pnp_api()
+                };
                 _sd_pin = sd;
-                fs
+                (fs, pnp_api)
             } else {
-                self.fs()
+                (self.fs(), self.snapshot_host.shared_pnp_api())
             };
-            // The request resolves the way a program built for this file system would: through the
-            // manifest, when one covers it.
-            let pnp_api = tsrs_pnp::pnp::init_pnp_api(Arc::clone(&fs), &cwd).map(Arc::new);
             call_host = FsHost { fs, cwd: cwd.clone(), pnp_api };
             let mut options = ResolverOptions::new(&call_host, data.compiler_options);
             options.extra_extensions = extra_extensions;
