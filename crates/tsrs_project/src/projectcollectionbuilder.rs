@@ -428,6 +428,7 @@ impl ProjectCollectionBuilder {
                     self.delete_project(&ProjectEntry::Configured(entry), logger);
                 }
             }
+            self.config_file_registry_builder.cleanup();
         }
 
         // Place newly API-opened files like LSP's textDocument/didOpen, ensuring only
