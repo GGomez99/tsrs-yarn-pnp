@@ -1134,14 +1134,12 @@ impl FilesParser {
             .force_consistent_casing_in_file_names
             .is_false();
 
-        // recordedDuplicates tracks, per task data, the set of file-name casings that
-        // have already been recorded in duplicateSourceFiles. A file that is reached
-        // from multiple import sites is walked once per site, but each distinct casing
-        // is only parsed and acquired in the parse cache once. Recording the same casing
-        // as a duplicate more than once would cause it to be released more times than it
-        // was acquired when the snapshot is disposed, leaving a dangling cache entry that
-        // panics the next time it is referenced.
-        let mut recorded_duplicates: FxHashMap<DataId, FxHashSet<String>> = FxHashMap::default();
+        // Tracks which parse tasks contributed their parsed file to `all_files`. Any other
+        // non-supplemental task with `file.is_some()` (e.g. transitive subtasks of a deduplicated
+        // package instance, duplicate casings, or unwalked prefetched tasks) and any unconsumed
+        // speculative parse were still acquired through the host and must be recorded in
+        // `duplicate_source_files` so snapshot disposal releases their parse-cache references.
+        let mut included_tasks = vec![false; loader.tasks.len()];
         // Include reasons by data (one per path), moved into the path-keyed map at the end in first-seen order:
         // keying by path here would hash each file's path once per import edge (vscode: 110k edges, 10k files).
         let mut reasons_by_data: Vec<Vec<P<FileIncludeReason>>> = Vec::new();
@@ -1193,6 +1191,7 @@ impl FilesParser {
                     let path = loader.tasks[task].path.clone();
                     let (files_key, resolutions_key, type_resolutions_key, metadata_key) =
                         (path.clone(), path.clone(), path.clone(), path.clone());
+                    included_tasks[task] = true;
                     if let Some(lib_file) = loader.tasks[task].lib_file {
                         lib_files.push(file);
                         lib_files_map.insert(path.clone(), lib_file);
@@ -1260,15 +1259,6 @@ impl FilesParser {
                         let name = &loader.tasks[task].normalized_file_path;
                         let differs = !std::ptr::eq(checked_ptr, Arc::as_ptr(name))
                             && *loader.tasks[checked_task].normalized_file_path != **name;
-                        if let Some(file) = loader.tasks[task].file
-                            && differs
-                            && recorded_duplicates
-                                .entry(data)
-                                .or_default()
-                                .insert(loader.tasks[task].normalized_file_path.to_string())
-                        {
-                            duplicate_source_files.push(duplicate_source_file(file));
-                        }
                         // Identical names normalize identically; only differing ones need the comparison.
                         if force_consistent_casing && differs {
                             let checked_name = &loader.tasks[checked_task].normalized_file_path;
@@ -1338,12 +1328,6 @@ impl FilesParser {
                         if let Some(&package_id_file) =
                             package_id_to_source_file.get(&data_package_id)
                         {
-                            if let Some(file) = file {
-                                // Package deduplication keeps the first package instance in the
-                                // program, but we still parsed this file and acquired it through
-                                // the host, so snapshot disposal must release that extra owner.
-                                duplicate_source_files.push(duplicate_source_file(file));
-                            }
                             redirect_targets_map
                                 .entry(package_id_file.path().clone())
                                 .or_default()
@@ -1381,6 +1365,30 @@ impl FilesParser {
         }
 
         let loader = c.loader;
+        // Record every parsed file acquired through the host that did not land in `all_files`
+        // (including transitive subtasks of deduplicated package instances, differing-casing
+        // duplicates, and unconsumed speculative parses) so callers with a ref-counted parse cache
+        // release every owner on disposal.
+        for (task_idx, task) in loader.tasks.iter().enumerate() {
+            if !included_tasks[task_idx]
+                && !task.is_content_mapper_supplemental
+                && let Some(file) = task.file
+            {
+                duplicate_source_files.push(duplicate_source_file(file));
+            }
+        }
+        if !loader.files_parser.speculative.is_empty() {
+            let mut unused_paths: Vec<Path> =
+                loader.files_parser.speculative.keys().cloned().collect();
+            unused_paths.sort();
+            for path in unused_paths {
+                if let Some(spec) = loader.files_parser.speculative.remove(&path)
+                    && let Some(file) = spec.file
+                {
+                    duplicate_source_files.push(duplicate_source_file(file));
+                }
+            }
+        }
         let reason_keys: Vec<Path> =
             reasons_order.iter().map(|&(_, task)| loader.tasks[task].path.clone()).collect();
         include_data.file_include_reasons.extend(

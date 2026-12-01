@@ -9,7 +9,9 @@ use tsrs_lsproto as lsproto;
 use tsrs_vfs::{FS, bundled, vfstest};
 
 use tsrs_project::filechange::{FileChange, FileChangeKind, FileChangeSummary};
+use tsrs_project::parsecache::new_parse_cache;
 use tsrs_project::project::new_synthetic_project_id;
+use tsrs_project::refcountcache::RefCountCacheOptions;
 use tsrs_project::session::{Session, SessionInit, SessionOptions, new_session};
 use tsrs_project::snapshot::APISnapshotRequest;
 
@@ -111,7 +113,133 @@ fn api_close_projects_evicts_unused_cached_disk_files() {
         "closing pkg-a should evict cached disk files only referenced by pkg-a"
     );
 
+    assert!(
+        snap1.config_file_registry.get_config(&tsrs_core::tspath::Path::from("/pkg-a/tsconfig.json")).is_some(),
+        "pkg-a config should be registered while open"
+    );
+    assert!(
+        snap2.config_file_registry.get_config(&tsrs_core::tspath::Path::from("/pkg-a/tsconfig.json")).is_none(),
+        "closing pkg-a should clean up its entry from config_file_registry"
+    );
+
     snap1.deref();
     snap2.deref();
     session.close();
+}
+
+#[test]
+fn deduplicated_package_subfiles_are_released_from_parse_cache() {
+    let parse_cache = Arc::new(new_parse_cache(RefCountCacheOptions::default()));
+    let files: &[(&str, &str)] = &[
+        (
+            "/app/tsconfig.json",
+            r#"{ "compilerOptions": { "noLib": true, "module": "esnext", "moduleResolution": "bundler" } }"#,
+        ),
+        (
+            "/app/src/index.ts",
+            "import { a } from 'dup-lib';
+import { useOther } from '../other';
+export const both = [a, useOther()];
+",
+        ),
+        ("/app/other/index.ts", "import { a } from 'dup-lib';
+export const useOther = () => a;
+"),
+        (
+            "/app/node_modules/dup-lib/package.json",
+            r#"{ "name": "dup-lib", "version": "1.0.0", "types": "index.d.ts" }"#,
+        ),
+        ("/app/node_modules/dup-lib/index.d.ts", "export * from './sub1';
+export * from './sub2';
+"),
+        ("/app/node_modules/dup-lib/sub1.d.ts", "export declare const a: number;
+"),
+        ("/app/node_modules/dup-lib/sub2.d.ts", "export declare const b: string;
+"),
+        (
+            "/app/other/node_modules/dup-lib/package.json",
+            r#"{ "name": "dup-lib", "version": "1.0.0", "types": "index.d.ts" }"#,
+        ),
+        (
+            "/app/other/node_modules/dup-lib/index.d.ts",
+            "export * from './sub1';
+export * from './sub2';
+",
+        ),
+        ("/app/other/node_modules/dup-lib/sub1.d.ts", "export declare const a: number;
+"),
+        ("/app/other/node_modules/dup-lib/sub2.d.ts", "export declare const b: string;
+"),
+    ];
+    let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::new(vfstest::from_map(
+        files.iter().map(|(k, v)| (k.to_string(), vfstest::MapFile::from(v.to_string()))),
+        false,
+    ))));
+    let session = new_session(&SessionInit {
+        background_ctx: Context::background(),
+        options: Arc::new(SessionOptions {
+            current_directory: "/".to_string(),
+            default_library_path: bundled::lib_path(),
+            typings_location: "/home/src/Library/Caches/typescript".to_string(),
+            position_encoding: lsproto::PositionEncodingKind::UTF8,
+            watch_enabled: false,
+            logging_enabled: false,
+            ..Default::default()
+        }),
+        fs,
+        pnp_api: None,
+        client: None,
+        logger: None,
+        npm_executor: None,
+        spawner: None,
+        content_mapper_logger: None,
+        parse_cache: Some(Arc::clone(&parse_cache)),
+        content_mapped_parse_cache: None,
+    });
+
+    let snap1 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                open_projects: Some(new_set_from_items(["/app/tsconfig.json".to_string()])),
+                ..Default::default()
+            })),
+        )
+        .expect("opening /app/tsconfig.json should succeed");
+    let program = snap1
+        .project_collection
+        .projects()
+        .into_iter()
+        .find_map(|p| p.get_program())
+        .expect("project should have a program");
+    assert!(
+        program.duplicate_source_files().len() >= 3,
+        "expected deduplicated package index.d.ts plus its transitive sub1.d.ts/sub2.d.ts in duplicate_source_files, got {}",
+        program.duplicate_source_files().len()
+    );
+    assert!(parse_cache.len() > 0, "expected parsed files in parse_cache while project is open");
+
+    let snap2 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                close_projects: Some(new_set_from_items([tsrs_core::tspath::Path::from(
+                    "/app/tsconfig.json",
+                )])),
+                ..Default::default()
+            })),
+        )
+        .expect("closing /app/tsconfig.json should succeed");
+
+    snap1.deref();
+    snap2.deref();
+    session.close();
+
+    assert_eq!(
+        parse_cache.len(),
+        0,
+        "all parse-cache entries (including transitive sub-files of deduplicated packages) must be released when snapshots are disposed"
+    );
 }
