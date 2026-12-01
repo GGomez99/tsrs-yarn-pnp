@@ -44,3 +44,42 @@ fn deferred_binding_uses_program_regions() {
         unsafe { free_unshared_program(program) };
     }
 }
+
+#[test]
+fn free_program_releases_compiler_host_with_automatic_type_directives() {
+    let config = new_parsed_command_line(
+        P::new(CompilerOptions {
+            no_lib: Tristate::True,
+            // Request an automatic type directive so FileLoader resolves type directives via the host.
+            types: Some(vec!["foo".to_string()]),
+            ..Default::default()
+        }),
+        vec!["/index.ts".into()],
+        Vec::new(),
+        tspath::ComparePathsOptions::default(),
+    );
+    let host = new_compiler_host(
+        "/",
+        Arc::new(vfstest::from_map(
+            [
+                ("/index.ts", "export const value = 1;"),
+                ("/node_modules/@types/foo/index.d.ts", "declare const foo: number;"),
+            ],
+            true,
+        )),
+        "",
+        None,
+        None,
+        None,
+    );
+    let weak_host = Arc::downgrade(&host);
+    let program = new_program(ProgramOptions::new(P::new(config), host));
+    assert!(program.get_source_file("/node_modules/@types/foo/index.d.ts").is_some());
+    // SAFETY: this program has no shared versions or live checker handles.
+    unsafe { free_unshared_program(program) };
+    assert_eq!(
+        weak_host.strong_count(),
+        0,
+        "CompilerHost must not be leaked after freeing the program"
+    );
+}
