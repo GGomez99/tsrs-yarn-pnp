@@ -143,9 +143,14 @@ impl Orchestrator {
         self.host.get().unwrap()
     }
 
-    // orchestrator.go:94
+    // orchestrator.go:94 and `relativePath` (:98): the absolute name when the relative path would start with a root.
     pub(crate) fn relative_file_name(&self, file_name: &str) -> String {
-        tspath::convert_to_relative_path(file_name, &self.compare_paths_options)
+        tspath::relative_path_from_path(
+            &self.compare_paths_options.current_directory,
+            file_name,
+            self.compare_paths_options.use_case_sensitive_file_names,
+        )
+        .unwrap_or_else(|| file_name.to_string())
     }
 
     // orchestrator.go:98
@@ -732,18 +737,26 @@ impl Orchestrator {
         build_result
     }
 
-    // orchestrator.go:925
-    pub fn range_tasks(&'static self, order: &[String], f: &(dyn Fn(&Path, P<BuildTask>) + Sync)) {
-        let mut num_routines = 4;
+    /// How many projects build at once (`rangeTasks`): `--builders`, default 4, one with `--singleThreaded`.
+    pub(crate) fn builder_count(&self) -> usize {
         if self.api_mode.load(Ordering::SeqCst) {
             // API builds: one task region is entered at a time. Concurrent tasks could each wait to enter the
             // other's region (`arena::enter_owner` for lazily filled data of a shared source file), so the API
             // runs one builder.
-            num_routines = 1;
+            1
         } else if self.opts.command.compiler_options.single_threaded.is_true() {
-            num_routines = 1;
-        } else if let Some(builders) = self.opts.command.build_options.builders {
-            num_routines = builders as usize;
+            1
+        } else {
+            self.opts.command.build_options.builders.map_or(4, |builders| builders as usize)
+        }
+    }
+
+    // orchestrator.go:925
+    pub fn range_tasks(&'static self, order: &[String], f: &(dyn Fn(&Path, P<BuildTask>) + Sync)) {
+        let num_routines = self.builder_count();
+        // TSRS_MEM_SPLIT: with programs built at once, only the report at exit runs, without the allocator walk.
+        if num_routines > 1 {
+            tsrs_core::memsplit::set_concurrent_programs(true);
         }
 
         let current_task_index = std::sync::atomic::AtomicUsize::new(0);

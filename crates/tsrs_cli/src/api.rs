@@ -51,9 +51,7 @@ pub fn parse_api_flags(args: &[String]) -> Result<ApiFlags, ()> {
     // Go defaults: cwd = os.Getwd(), useCaseSensitiveFileNames = the OS filesystem's sensitivity.
     let cwd = match flags.string_value("cwd") {
         c if !c.is_empty() => c,
-        _ => std::env::current_dir()
-            .map(|d| d.to_string_lossy().replace('\\', "/"))
-            .map_err(|_| ())?,
+        _ => osvfs::getwd().map(|d| d.replace('\\', "/")).map_err(|_| ())?,
     };
     let case_sensitive = flags.bool_value("useCaseSensitiveFileNames");
     let callbacks = flags.string_value("callbacks");
@@ -77,9 +75,7 @@ pub fn parse_api_flags(args: &[String]) -> Result<ApiFlags, ()> {
 pub fn new_api_session(flags: &ApiFlags) -> Result<(Arc<Session>, Arc<CallbackFs>), String> {
     let os_fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
     let config = CallbackConfig::parse(&flags.callbacks)?;
-    let system_cwd = std::env::current_dir()
-        .map(|d| d.to_string_lossy().replace('\\', "/"))
-        .map_err(|e| e.to_string())?;
+    let system_cwd = osvfs::getwd().map(|d| d.replace('\\', "/")).map_err(|e| e.to_string())?;
     let cwd = tspath::to_rooted_path(&flags.cwd, &system_cwd);
     // Probe Yarn PnP on the OS filesystem before wrapping in CallbackFs: new_api_session runs
     // before the transport connection exists, so probing through CallbackFs would trigger client

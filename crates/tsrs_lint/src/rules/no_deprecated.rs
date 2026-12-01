@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use tsrs_ast::{Kind, Node, NodeFlags, Symbol, SymbolFlags};
-use tsrs_checker::{CheckMode, ContextFlags, LiteralValue, Type, TypeFlags};
+use tsrs_ast::{self as ast, Kind, Node, NodeFlags, Symbol, SymbolFlags};
+use tsrs_checker::{CheckMode, ContextFlags, LiteralValue, ObjectFlags, Type, TypeFlags};
 use tsrs_core::{P, json::Value};
 
 use crate::protocol::RuleMessage;
@@ -14,9 +14,165 @@ use crate::type_matches_specifier::{
     TypeOrValueSpecifier, symbol_matches_specifier_name_and_source, type_matches_some_specifier,
     value_matches_some_specifier,
 };
+use crate::utils::union_type_parts;
 
 pub struct NoDeprecated {
     allow: Vec<TypeOrValueSpecifier>,
+    deprecations: Deprecations,
+}
+
+#[derive(Clone, Default)]
+struct Deprecation {
+    has_tags: bool,
+    deprecated: bool,
+    reason: String,
+}
+
+#[derive(Default)]
+struct Deprecations {
+    symbols: FxHashMap<P<Symbol>, Deprecation>,
+    accessors: FxHashMap<(P<Symbol>, Kind), Deprecation>,
+}
+
+impl Deprecations {
+    fn symbol(&mut self, context: &mut RuleContext<'_>, symbol: P<Symbol>) -> Deprecation {
+        if let Some(info) = self.symbols.get(&symbol) {
+            return info.clone();
+        }
+        self.symbols.insert(symbol, Deprecation::default());
+        let info = self.declarations(context, symbol.declarations());
+        self.symbols.insert(symbol, info.clone());
+        info
+    }
+
+    fn accessor(
+        &mut self,
+        context: &mut RuleContext<'_>,
+        symbol: P<Symbol>,
+        kind: Kind,
+    ) -> Deprecation {
+        if let Some(info) = self.accessors.get(&(symbol, kind)) {
+            return info.clone();
+        }
+        self.accessors.insert((symbol, kind), Deprecation::default());
+        let declarations: Vec<_> = symbol
+            .declarations()
+            .iter()
+            .copied()
+            .filter(|declaration| declaration.kind() == kind)
+            .collect();
+        let info = self.declarations(context, &declarations);
+        self.accessors.insert((symbol, kind), info.clone());
+        info
+    }
+
+    /// Ports the tag lookup of TypeScript's `findBaseOfDeclaration`. Returns `None` when no base
+    /// type has a member that `declaration` can inherit tags from.
+    fn base(
+        &mut self,
+        context: &mut RuleContext<'_>,
+        declaration: P<Node>,
+        seen: &mut Vec<P<Symbol>>,
+    ) -> Option<Deprecation> {
+        let mut container = declaration.parent()?;
+        if container.kind() == Kind::Constructor {
+            container = container.parent()?;
+        }
+        let symbol = declaration.symbol()?;
+        let class_extends;
+        let (extends, implements): (&[P<Node>], &[P<Node>]) =
+            if container.kind() == Kind::InterfaceDeclaration {
+                (ast::get_heritage_elements(container, Kind::ExtendsKeyword), &[])
+            } else if ast::is_class_like(container) {
+                class_extends = ast::get_class_extends_heritage_element(container);
+                (class_extends.as_slice(), ast::get_implements_heritage_clause_elements(container))
+            } else {
+                return None;
+            };
+        let is_static = ast::has_static_modifier(declaration);
+        for &super_type_node in extends.iter().chain(implements) {
+            let mut base_type = context.checker.get_type_at_location(super_type_node);
+            // A class's extends type carries the derived `this` type, and resolving its members
+            // instantiates the whole base chain again.
+            if base_type.object_flags().intersects(ObjectFlags::Reference)
+                && let Some(target) = base_type.target()
+            {
+                base_type = target;
+            }
+            if is_static && let Some(base_symbol) = base_type.symbol() {
+                base_type = context.checker.get_type_of_symbol_exported(base_symbol);
+            }
+            let Some(property) = context.checker.get_property_of_type(base_type, symbol.name())
+            else {
+                continue;
+            };
+            if seen.contains(&property) {
+                continue;
+            }
+            seen.push(property);
+            if ast::is_accessor(declaration) {
+                let info = self.accessor(context, property, declaration.kind());
+                if info.has_tags {
+                    return Some(info);
+                }
+            } else if property.declarations().len() != 1 {
+                continue;
+            }
+            return Some(self.symbol(context, property));
+        }
+        None
+    }
+
+    /// Ports the deprecation lookup of TypeScript's `getJsDocTagsOfDeclarations`. Declarations
+    /// without `JSDoc` tags, or with `@inheritDoc`, also inherit the tags of the member they
+    /// override or implement. `has_tags` reports whether any tag was found, which decides whether
+    /// accessors fall back to the tags of the whole property.
+    fn declarations(
+        &mut self,
+        context: &mut RuleContext<'_>,
+        declarations: &[P<Node>],
+    ) -> Deprecation {
+        let mut own = Deprecation::default();
+        let mut inherit_doc = false;
+        for &declaration in declarations {
+            if !own.deprecated && context.checker.is_deprecated_declaration(declaration) {
+                own = Deprecation {
+                    has_tags: true,
+                    deprecated: true,
+                    reason: jsdoc_deprecation_from_node(declaration),
+                };
+            }
+            for &jsdoc in declaration.jsdoc(None) {
+                let Some(tags) = jsdoc.as_jsdoc().tags else {
+                    continue;
+                };
+                for &tag in tags.nodes() {
+                    own.has_tags = true;
+                    if matches!(tag.tag_name().text(), "inheritDoc" | "inheritdoc") {
+                        inherit_doc = true;
+                    }
+                }
+            }
+        }
+        if own.has_tags && !inherit_doc {
+            return own;
+        }
+        let mut seen = Vec::new();
+        let mut inherited = None;
+        for &declaration in declarations {
+            let Some(info) = self.base(context, declaration, &mut seen) else {
+                continue;
+            };
+            own.has_tags |= info.has_tags;
+            if info.deprecated {
+                inherited = Some(info.reason);
+            }
+        }
+        if let Some(reason) = inherited {
+            return Deprecation { has_tags: true, deprecated: true, reason };
+        }
+        own
+    }
 }
 
 fn jsdoc_deprecation_from_node(mut node: P<Node>) -> String {
@@ -45,30 +201,35 @@ fn jsdoc_deprecation_from_node(mut node: P<Node>) -> String {
     String::new()
 }
 
-fn jsdoc_deprecation(context: &mut RuleContext<'_>, symbol: Option<P<Symbol>>) -> Option<String> {
-    for &declaration in symbol?.declarations() {
-        if context.checker.is_deprecated_declaration(declaration) {
-            return Some(jsdoc_deprecation_from_node(declaration));
-        }
-    }
-    None
+fn jsdoc_deprecation(
+    context: &mut RuleContext<'_>,
+    deprecations: &mut Deprecations,
+    symbol: Option<P<Symbol>>,
+) -> Option<String> {
+    let info = deprecations.symbol(context, symbol?);
+    info.deprecated.then_some(info.reason)
 }
 
 fn search_aliases(
     context: &mut RuleContext<'_>,
+    deprecations: &mut Deprecations,
     symbol: Option<P<Symbol>>,
     check_target: bool,
 ) -> Option<String> {
     let mut symbol = symbol?;
     if !symbol.flags().intersects(SymbolFlags::Alias) {
-        return if check_target { jsdoc_deprecation(context, Some(symbol)) } else { None };
+        return if check_target {
+            jsdoc_deprecation(context, deprecations, Some(symbol))
+        } else {
+            None
+        };
     }
     let target = context.checker.get_aliased_symbol(symbol);
     // A circular alias chain (for example `export { x } from './a'` in a.ts) never reaches nil or
     // the target, so stop at the first alias that has been visited.
     let mut visited = FxHashSet::default();
     while symbol.flags().intersects(SymbolFlags::Alias) && visited.insert(symbol) {
-        if let Some(reason) = jsdoc_deprecation(context, Some(symbol)) {
+        if let Some(reason) = jsdoc_deprecation(context, deprecations, Some(symbol)) {
             return Some(reason);
         }
         if tsrs_checker::Checker::get_declaration_of_alias_symbol(symbol).is_none() {
@@ -79,20 +240,25 @@ fn search_aliases(
         };
         symbol = next;
         if check_target && symbol == target {
-            return jsdoc_deprecation(context, Some(symbol));
+            return jsdoc_deprecation(context, deprecations, Some(symbol));
         }
     }
     None
 }
 
 fn is_node_callee_of_parent(node: P<Node>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = ast::walk_up_parenthesized_expressions(node.parent()) else {
         return false;
     };
     match parent.kind() {
-        Kind::NewExpression | Kind::CallExpression => parent.expression() == Some(node),
-        Kind::TaggedTemplateExpression => parent.as_tagged_template_expression().tag == node,
+        Kind::NewExpression | Kind::CallExpression => {
+            parent.expression().map(ast::skip_parentheses) == Some(node)
+        }
+        Kind::TaggedTemplateExpression => {
+            ast::skip_parentheses(parent.as_tagged_template_expression().tag) == node
+        }
         Kind::JsxOpeningElement => parent.as_jsx_opening_element().tag_name == node,
+        Kind::JsxSelfClosingElement => parent.as_jsx_self_closing_element().tag_name == node,
         _ => false,
     }
 }
@@ -109,14 +275,19 @@ fn get_call_like_node(mut node: P<Node>) -> Option<P<Node>> {
     is_node_callee_of_parent(node).then_some(node)
 }
 
-fn call_like_deprecation(context: &mut RuleContext<'_>, node: P<Node>) -> Option<String> {
-    let parent = node.parent()?;
+fn call_like_deprecation(
+    context: &mut RuleContext<'_>,
+    deprecations: &mut Deprecations,
+    node: P<Node>,
+) -> Option<String> {
+    let parent = ast::walk_up_parenthesized_expressions(node.parent())?;
     let signature = context.checker.get_resolved_signature(parent, None, CheckMode::Normal);
     let declaration = signature.declaration();
-    if let Some(declaration) = declaration
-        && context.checker.is_deprecated_declaration(declaration)
-    {
-        return Some(jsdoc_deprecation_from_node(declaration));
+    if let Some(declaration) = declaration {
+        let info = deprecations.declarations(context, &[declaration]);
+        if info.deprecated {
+            return Some(info.reason);
+        }
     }
     let symbol = context.checker.get_symbol_at_location_exported(node)?;
     let aliased = if symbol.flags().intersects(SymbolFlags::Alias) {
@@ -128,16 +299,33 @@ fn call_like_deprecation(context: &mut RuleContext<'_>, node: P<Node>) -> Option
         .and_then(|symbol| symbol.declarations().first().map(|node| node.kind()))
         .unwrap_or(Kind::Unknown);
     if matches!(kind, Kind::MethodDeclaration | Kind::FunctionDeclaration | Kind::MethodSignature) {
-        search_aliases(context, Some(symbol), false).or_else(|| {
-            if declaration.is_none() { jsdoc_deprecation(context, aliased) } else { None }
+        search_aliases(context, deprecations, Some(symbol), false).or_else(|| {
+            if declaration.is_none() {
+                jsdoc_deprecation(context, deprecations, aliased)
+            } else {
+                None
+            }
         })
     } else {
-        search_aliases(context, Some(symbol), true)
+        search_aliases(context, deprecations, Some(symbol), true)
     }
+}
+
+fn constituent_deprecation(
+    context: &mut RuleContext<'_>,
+    deprecations: &mut Deprecations,
+    constituents: &[P<Type>],
+    name: &str,
+) -> Option<(P<Type>, String)> {
+    constituents.iter().find_map(|&constituent| {
+        let property = context.checker.get_property_of_type(constituent, name);
+        jsdoc_deprecation(context, deprecations, property).map(|reason| (constituent, reason))
+    })
 }
 
 fn jsx_attribute_deprecation(
     context: &mut RuleContext<'_>,
+    deprecations: &mut Deprecations,
     element: P<Node>,
     name: &str,
 ) -> Option<String> {
@@ -147,8 +335,8 @@ fn jsx_attribute_deprecation(
         _ => return None,
     };
     let t = context.checker.get_contextual_type(tag, ContextFlags::None)?;
-    let symbol = context.checker.get_property_of_type(t, name);
-    jsdoc_deprecation(context, symbol)
+    constituent_deprecation(context, deprecations, union_type_parts(&t), name)
+        .map(|(_, reason)| reason)
 }
 
 fn literal_name(t: P<Type>) -> Option<Cow<'static, str>> {
@@ -238,15 +426,16 @@ fn binding_pattern_source_type(
 
 fn property_deprecation(
     context: &mut RuleContext<'_>,
+    deprecations: &mut Deprecations,
     node: P<Node>,
     source: P<Type>,
     name: &str,
 ) -> Option<String> {
     let property = context.checker.get_property_of_type(source, name);
     let symbol = context.checker.get_symbol_at_location_exported(node);
-    search_aliases(context, symbol, true)
-        .or_else(|| jsdoc_deprecation(context, property))
-        .or_else(|| jsdoc_deprecation(context, symbol))
+    search_aliases(context, deprecations, symbol, true)
+        .or_else(|| jsdoc_deprecation(context, deprecations, property))
+        .or_else(|| jsdoc_deprecation(context, deprecations, symbol))
         .or_else(|| {
             let declaration = symbol?.value_declaration()?;
             let symbol = context.checker.get_shorthand_assignment_value_symbol(Some(declaration));
@@ -254,16 +443,20 @@ fn property_deprecation(
                 .parent()
                 .is_some_and(|parent| parent.kind() == Kind::ShorthandPropertyAssignment)
             {
-                search_aliases(context, symbol, true)
+                search_aliases(context, deprecations, symbol, true)
             } else {
-                jsdoc_deprecation(context, symbol)
+                jsdoc_deprecation(context, deprecations, symbol)
             }
         })
 }
 
-fn deprecation_reason(context: &mut RuleContext<'_>, node: P<Node>) -> Option<String> {
+fn deprecation_reason(
+    context: &mut RuleContext<'_>,
+    deprecations: &mut Deprecations,
+    node: P<Node>,
+) -> Option<String> {
     if let Some(callee) = get_call_like_node(node) {
-        return call_like_deprecation(context, callee);
+        return call_like_deprecation(context, deprecations, callee);
     }
     if let Some(parent) = node.parent()
         && node.kind() != Kind::SuperKeyword
@@ -271,7 +464,7 @@ fn deprecation_reason(context: &mut RuleContext<'_>, node: P<Node>) -> Option<St
         if parent.kind() == Kind::JsxAttribute
             && let Some(element) = parent.parent().and_then(|attributes| attributes.parent())
         {
-            return jsx_attribute_deprecation(context, element, node.text());
+            return jsx_attribute_deprecation(context, deprecations, element, node.text());
         }
         if parent.kind() == Kind::BindingElement
             && parent.parent().is_some_and(|pattern| {
@@ -289,7 +482,7 @@ fn deprecation_reason(context: &mut RuleContext<'_>, node: P<Node>) -> Option<St
             } else {
                 node.text()
             };
-            if let Some(reason) = property_deprecation(context, node, source, name) {
+            if let Some(reason) = property_deprecation(context, deprecations, node, source, name) {
                 return Some(reason);
             }
         }
@@ -297,13 +490,15 @@ fn deprecation_reason(context: &mut RuleContext<'_>, node: P<Node>) -> Option<St
             && let Some(object) = parent.parent()
         {
             let source = context.checker.get_type_at_location(object);
-            if let Some(reason) = property_deprecation(context, node, source, node.text()) {
+            if let Some(reason) =
+                property_deprecation(context, deprecations, node, source, node.text())
+            {
                 return Some(reason);
             }
         }
     }
     let symbol = context.checker.get_symbol_at_location_exported(node);
-    search_aliases(context, symbol, true)
+    search_aliases(context, deprecations, symbol, true)
 }
 
 fn is_declaration(node: P<Node>) -> bool {
@@ -323,6 +518,7 @@ fn is_declaration(node: P<Node>) -> bool {
         | Kind::PropertyDeclaration
         | Kind::GetAccessor
         | Kind::SetAccessor
+        | Kind::Parameter
         | Kind::ImportEqualsDeclaration => parent.name() == Some(node),
         Kind::PropertyAssignment => {
             parent.initializer() != Some(node)
@@ -339,8 +535,7 @@ fn is_declaration(node: P<Node>) -> bool {
         | Kind::MethodSignature
         | Kind::PropertySignature
         | Kind::TypeAliasDeclaration
-        | Kind::TypeParameter
-        | Kind::Parameter => true,
+        | Kind::TypeParameter => true,
         _ => false,
     }
 }
@@ -381,14 +576,14 @@ impl NoDeprecated {
             }
             _ => return Err("no-deprecated: allow must be an array".into()),
         };
-        Ok(Self { allow })
+        Ok(Self { allow, deprecations: Deprecations::default() })
     }
 
-    fn check_identifier(&self, context: &mut RuleContext<'_>, node: P<Node>) {
+    fn check_identifier(&mut self, context: &mut RuleContext<'_>, node: P<Node>) {
         if is_declaration(node) || is_inside_import(Some(node)) {
             return;
         }
-        let Some(reason) = deprecation_reason(context, node) else {
+        let Some(reason) = deprecation_reason(context, &mut self.deprecations, node) else {
             return;
         };
         if !self.allow.is_empty() {
@@ -407,7 +602,7 @@ impl NoDeprecated {
         report(context, node, &name, &reason);
     }
 
-    fn check_object_literal_property(&self, context: &mut RuleContext<'_>, node: P<Node>) {
+    fn check_object_literal_property(&mut self, context: &mut RuleContext<'_>, node: P<Node>) {
         let Some(parent) =
             node.parent().filter(|parent| parent.kind() == Kind::ObjectLiteralExpression)
         else {
@@ -419,21 +614,26 @@ impl NoDeprecated {
         let Some(name) = object_literal_property_name(context, name_node) else {
             return;
         };
-        let Some(contextual) =
-            context.checker.get_apparent_type_of_contextual_type(parent, ContextFlags::None)
+        let Some(contextual) = context.checker.get_contextual_type(parent, ContextFlags::None)
         else {
             return;
         };
-        let property = context.checker.get_property_of_type(contextual, &name);
-        if property.is_none_or(|property| !context.checker.is_deprecated_symbol(property)) {
-            return;
-        }
-        let Some(reason) = jsdoc_deprecation(context, property) else {
+        // An object literal can't satisfy a primitive constituent, whose apparent type can have
+        // unrelated deprecated members such as `String#link`.
+        let constituents: Vec<_> = union_type_parts(&contextual)
+            .iter()
+            .copied()
+            .filter(|t| !t.flags().intersects(TypeFlags::Primitive))
+            .collect();
+        let Some((constituent, reason)) =
+            constituent_deprecation(context, &mut self.deprecations, &constituents, &name)
+        else {
             return;
         };
+        let property = context.checker.get_property_of_type(constituent, &name);
         if !self.allow.is_empty() {
             let name_type = context.checker.get_type_at_location(name_node);
-            if type_matches_some_specifier(contextual, &self.allow, context.program)
+            if type_matches_some_specifier(constituent, &self.allow, context.program)
                 || type_matches_some_specifier(name_type, &self.allow, context.program)
                 || self.allow.iter().any(|specifier| {
                     symbol_matches_specifier_name_and_source(
@@ -450,7 +650,7 @@ impl NoDeprecated {
         report(context, name_node, if name.is_empty() { "\"\"" } else { &name }, &reason);
     }
 
-    fn check_element_access(&self, context: &mut RuleContext<'_>, node: P<Node>) {
+    fn check_element_access(&mut self, context: &mut RuleContext<'_>, node: P<Node>) {
         let element = node.as_element_access_expression();
         let t = context.checker.get_type_at_location(element.argument_expression);
         if !t.flags().intersects(
@@ -462,11 +662,15 @@ impl NoDeprecated {
         let Some(name) = literal_name(t) else {
             return;
         };
-        let property = context.checker.get_property_of_type(object, &name);
-        let Some(reason) = jsdoc_deprecation(context, property) else {
+        let Some((constituent, reason)) = constituent_deprecation(
+            context,
+            &mut self.deprecations,
+            union_type_parts(&object),
+            &name,
+        ) else {
             return;
         };
-        if type_matches_some_specifier(object, &self.allow, context.program) {
+        if type_matches_some_specifier(constituent, &self.allow, context.program) {
             return;
         }
         report(context, element.argument_expression, &name, &reason);
@@ -501,6 +705,14 @@ impl Rule for NoDeprecated {
                     parent.kind(),
                     Kind::JsxClosingElement | Kind::ExportDeclaration | Kind::NamespaceExport
                 ) {
+                    return;
+                }
+                if let Some(access) = ast::walk_up_parenthesized_expressions(Some(parent))
+                    && access.kind() == Kind::ElementAccessExpression
+                    && ast::skip_parentheses(
+                        access.as_element_access_expression().argument_expression,
+                    ) == node
+                {
                     return;
                 }
                 if parent.kind() == Kind::ExportSpecifier {

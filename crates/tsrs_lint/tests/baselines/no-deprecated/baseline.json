@@ -1251,6 +1251,17 @@
             "circular-import-b.ts": "import value from './circular-import-a';\nexport default value;"
           },
           "Diagnostics": []
+        },
+        {
+          "Code": "\n/** @deprecated Use a literal key. */\nconst key = 'x';\nconst obj = { x: 1 };\nobj[key];\nobj[(key)];\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Options": null,
+          "TSConfig": "",
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": []
         }
       ],
       "Invalid": [
@@ -6762,6 +6773,78 @@
           ]
         },
         {
+          "Code": "\nclass Base {\n  /** @deprecated Use other. */\n  method(): void {}\n}\nclass Sub extends Base {\n  override method(): void {}\n}\nnew Sub().method();\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 9,
+              "Column": 11,
+              "EndLine": 9,
+              "EndColumn": 17,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`method` is deprecated. Use other."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 134,
+                "end": 140
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface Base {\n  /** @deprecated Use other. */\n  value: number;\n}\ninterface Override extends Base {\n  value: number;\n}\ndeclare const override: Override;\noverride.value;\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 10,
+              "Column": 10,
+              "EndLine": 10,
+              "EndColumn": 15,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`value` is deprecated. Use other."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 165,
+                "end": 170
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
           "Code": "import { deprecatedVariable } from './deprecated';\ndeprecatedVariable;",
           "Only": false,
           "Skip": false,
@@ -7146,6 +7229,537 @@
                 "pos": 65,
                 "end": 70
               }
+            }
+          ]
+        },
+        {
+          "Code": "\n/** @deprecated */\ndeclare function Widget(props: { mode: 'old' }): JSX.Element;\ndeclare function Widget(props: { mode: 'new' }): JSX.Element;\nconst a = <Widget mode=\"new\" />;\nconst b = <Widget mode=\"old\" />;\nconst c = <Widget mode=\"new\"></Widget>;\nconst d = <Widget mode=\"old\"></Widget>;\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecated",
+              "Line": 6,
+              "Column": 12,
+              "EndLine": 0,
+              "EndColumn": 0,
+              "Suggestions": []
+            },
+            {
+              "MessageId": "deprecated",
+              "Line": 8,
+              "Column": 12,
+              "EndLine": 0,
+              "EndColumn": 0,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": true,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecated",
+                "description": "`Widget` is deprecated."
+              },
+              "file_path": "react.tsx",
+              "range": {
+                "pos": 188,
+                "end": 194
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            },
+            {
+              "message": {
+                "id": "deprecated",
+                "description": "`Widget` is deprecated."
+              },
+              "file_path": "react.tsx",
+              "range": {
+                "pos": 261,
+                "end": 267
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\nfunction f(value: 'new'): void;\n/** @deprecated Use the new overload. */\nfunction f(value: 'old'): void;\nfunction f(value: string): void {}\n(f)('new');\n(f)('old');\ndeclare const obj: {\n  m(value: 'new'): void;\n  /** @deprecated */\n  m(value: 'old'): void;\n};\n(obj.m)('new');\n(obj.m)('old');\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 7,
+              "Column": 2,
+              "EndLine": 0,
+              "EndColumn": 0,
+              "Suggestions": []
+            },
+            {
+              "MessageId": "deprecated",
+              "Line": 14,
+              "Column": 6,
+              "EndLine": 0,
+              "EndColumn": 0,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`f` is deprecated. Use the new overload."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 154,
+                "end": 155
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            },
+            {
+              "message": {
+                "id": "deprecated",
+                "description": "`m` is deprecated."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 281,
+                "end": 282
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface Options {\n  /** @deprecated Use `b` instead. */\n  a?: string;\n  b?: string;\n}\ndeclare function optional(options?: Options): void;\noptional({ a: 'x' });\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 8,
+              "Column": 12,
+              "EndLine": 0,
+              "EndColumn": 13,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`a` is deprecated. Use `b` instead."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 152,
+                "end": 153
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface Options {\n  /** @deprecated Use `b` instead. */\n  a?: string;\n  b?: string;\n}\nconst x: Options | undefined = { a: 'x' };\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 7,
+              "Column": 34,
+              "EndLine": 0,
+              "EndColumn": 35,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`a` is deprecated. Use `b` instead."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 122,
+                "end": 123
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface Options {\n  /** @deprecated Use `b` instead. */\n  a?: string;\n  b?: string;\n}\nconst x: Options | { c: string } = { a: 'x' };\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 7,
+              "Column": 38,
+              "EndLine": 0,
+              "EndColumn": 39,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`a` is deprecated. Use `b` instead."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 126,
+                "end": 127
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface A {\n  a?: string;\n}\ninterface B {\n  /** @deprecated Use `b` instead. */\n  a?: string;\n}\nconst x: A | B = { a: 'x' };\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 9,
+              "Column": 20,
+              "EndLine": 0,
+              "EndColumn": 21,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`a` is deprecated. Use `b` instead."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 118,
+                "end": 119
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface A {\n  /** @deprecated Use `b` instead. */\n  a?: string;\n}\ninterface B {\n  /** @deprecated Use `c` instead. */\n  a?: string;\n}\nconst x: A | B = { a: 'x' };\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 10,
+              "Column": 20,
+              "EndLine": 0,
+              "EndColumn": 21,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`a` is deprecated. Use `b` instead."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 156,
+                "end": 157
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface A {\n  a?: string;\n}\ninterface B {\n  /** @deprecated Use `b` instead. */\n  a?: string;\n}\nconst x: A & B = { a: 'x' };\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 9,
+              "Column": 20,
+              "EndLine": 0,
+              "EndColumn": 21,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`a` is deprecated. Use `b` instead."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 118,
+                "end": 119
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface A {\n  /** @deprecated Use `b` instead. */\n  a?: string;\n}\ninterface B {\n  /** @deprecated Use `c` instead. */\n  a?: string;\n}\nconst x: A & B = { a: 'x' };\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 10,
+              "Column": 20,
+              "EndLine": 0,
+              "EndColumn": 21,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`a` is deprecated. Use `b` instead."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 156,
+                "end": 157
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface Options {\n  /** @deprecated */\n  a?: string;\n}\ndeclare const o: Options | undefined;\no?.['a'];\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecated",
+              "Line": 7,
+              "Column": 5,
+              "EndLine": 0,
+              "EndColumn": 8,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecated",
+                "description": "`a` is deprecated."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 100,
+                "end": 103
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\ninterface AProps {\n  /** @deprecated Use `c` instead. */\n  b?: string;\n}\n\nfunction A(props: AProps | { c: string }) {\n  return <div />;\n}\n\nconst a = <A b=\"\" />;\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 11,
+              "Column": 14,
+              "EndLine": 0,
+              "EndColumn": 15,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": true,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`b` is deprecated. Use `c` instead."
+              },
+              "file_path": "react.tsx",
+              "range": {
+                "pos": 153,
+                "end": 154
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\n/** @deprecated Use replacement. */\nconst old = 1;\nfunction f(x = old) { return x; }\nclass C {\n  constructor(private y = old) {}\n}\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 4,
+              "Column": 16,
+              "EndLine": 0,
+              "EndColumn": 0,
+              "Suggestions": []
+            },
+            {
+              "MessageId": "deprecatedWithReason",
+              "Line": 6,
+              "Column": 27,
+              "EndLine": 0,
+              "EndColumn": 0,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`old` is deprecated. Use replacement."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 67,
+                "end": 70
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            },
+            {
+              "message": {
+                "id": "deprecatedWithReason",
+                "description": "`old` is deprecated. Use replacement."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 122,
+                "end": 125
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
+            }
+          ]
+        },
+        {
+          "Code": "\n/** @deprecated Use a literal key. */\nconst key = 'x';\ndeclare const obj: {\n  /** @deprecated */\n  x: number;\n};\nobj[key];\n      ",
+          "Only": false,
+          "Skip": false,
+          "FileName": "",
+          "Output": [],
+          "Errors": [
+            {
+              "MessageId": "deprecated",
+              "Line": 8,
+              "Column": 5,
+              "EndLine": 0,
+              "EndColumn": 0,
+              "Suggestions": []
+            }
+          ],
+          "TSConfig": "",
+          "Options": null,
+          "Tsx": false,
+          "Files": {},
+          "Diagnostics": [
+            {
+              "message": {
+                "id": "deprecated",
+                "description": "`x` is deprecated."
+              },
+              "file_path": "file.ts",
+              "range": {
+                "pos": 118,
+                "end": 121
+              },
+              "kind": 0,
+              "rule": "no-deprecated"
             }
           ]
         }

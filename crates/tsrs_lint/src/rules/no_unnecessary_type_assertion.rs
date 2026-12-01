@@ -172,6 +172,9 @@ fn same_properties(context: &mut RuleContext<'_>, uncast: P<Type>, cast: P<Type>
 fn same_arguments(context: &mut RuleContext<'_>, uncast: P<Type>, cast: P<Type>) -> bool {
     type_arguments(context, uncast) == type_arguments(context, cast)
 }
+fn has_undefined_constituent(ty: P<Type>) -> bool {
+    utils::union_type_parts(&ty).iter().any(|part| part.flags().intersects(TypeFlags::Undefined))
+}
 fn equivalent_ignoring_undefined(uncast: P<Type>, cast: P<Type>) -> bool {
     let uncast_parts: FxHashSet<_> = utils::union_type_parts(&uncast)
         .iter()
@@ -642,8 +645,8 @@ fn type_unchanged(
         return false;
     }
     if context.program.options().exact_optional_property_types.is_true()
-        && uncast.flags().intersects(TypeFlags::Undefined)
-        && cast.flags().intersects(TypeFlags::Undefined)
+        && has_undefined_constituent(uncast)
+        && has_undefined_constituent(cast)
     {
         return equivalent_ignoring_undefined(uncast, cast);
     }
@@ -693,7 +696,7 @@ fn type_unchanged(
                     && !contains_flags(context, other, TypeFlags::TypeVariable | TypeFlags::Index)
             })
             && let Some(constraint) = context.checker.get_base_constraint_of_type(uncast)
-            && !context.checker.is_nullable_type(constraint)
+            && !has_nullable_type_flags(constraint)
         {
             return true;
         }
@@ -1201,11 +1204,20 @@ fn possibly_used_before_assigned(context: &mut RuleContext<'_>, node: P<Node>) -
     }
     false
 }
+fn has_nullable_type_flags(ty: P<Type>) -> bool {
+    utils::union_type_parts(&ty).iter().any(|part| {
+        part.flags().intersects(
+            TypeFlags::Any
+                | TypeFlags::Unknown
+                | TypeFlags::Null
+                | TypeFlags::Undefined
+                | TypeFlags::Void,
+        )
+    })
+}
+
 fn nullable_for_nonnull(context: &mut RuleContext<'_>, ty: P<Type>) -> bool {
-    context.checker.is_nullable_type(ty)
-        || utils::union_type_parts(&ty).iter().any(|part| {
-            part.flags().intersects(TypeFlags::Any | TypeFlags::Unknown | TypeFlags::Void)
-        })
+    context.checker.is_nullable_type(ty) || has_nullable_type_flags(ty)
 }
 
 fn check_nonnull(context: &mut RuleContext<'_>, node: P<Node>) {

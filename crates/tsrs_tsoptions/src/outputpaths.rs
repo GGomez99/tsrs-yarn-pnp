@@ -438,17 +438,16 @@ fn get_output_path_without_changing_extension(
     host: &dyn OutputPathsHost,
 ) -> String {
     if !output_directory.is_empty() {
-        return tspath::resolve_path(
-            output_directory,
-            &[&tspath::get_relative_path_from_directory(
-                &host.common_source_directory(),
-                input_file_name,
-                &ComparePathsOptions {
-                    use_case_sensitive_file_names: host.use_case_sensitive_file_names(),
-                    current_directory: host.get_current_directory().to_string(),
-                },
-            )],
-        );
+        // outputpaths.go:208: the input file name when the relative path would start with a root (a first segment such
+        // as `^` or `c:`).
+        let Some(relative_path) = tspath::relative_path_from_path(
+            &host.common_source_directory(),
+            input_file_name,
+            host.use_case_sensitive_file_names(),
+        ) else {
+            return input_file_name.to_string();
+        };
+        return tspath::resolve_relative_file(output_directory, &relative_path);
     }
     input_file_name.to_string()
 }
@@ -460,15 +459,20 @@ pub fn get_source_file_path_in_new_dir_worker(
     common_source_directory: &str,
     use_case_sensitive_file_names: bool,
 ) -> String {
-    let mut source_file_path = tspath::get_normalized_absolute_path(file_name, current_directory);
-    if let Some(trimmed) = tspath::trim_file_path_prefix(
-        &source_file_path,
+    // outputpaths.go:221 `GetSourceFileNameInNewDir`. The part below the common source directory is appended to the
+    // new directory as text, so a first segment such as `c:` or `^` stays below the new directory.
+    let source_file_path = tspath::get_normalized_absolute_path(file_name, current_directory);
+    if source_file_path == common_source_directory {
+        return source_file_path;
+    }
+    match tspath::relative_file_path_from_directory(
         common_source_directory,
+        &source_file_path,
         use_case_sensitive_file_names,
     ) {
-        source_file_path = trimmed.to_string();
+        Some(relative_path) => tspath::resolve_relative_file(new_dir_path, relative_path),
+        None => source_file_path,
     }
-    tspath::combine_paths(new_dir_path, &[&source_file_path])
 }
 
 fn get_own_emit_output_file_path(
@@ -510,23 +514,24 @@ pub fn get_build_info_file_name(options: &CompilerOptions, opts: &ComparePathsOp
     if options.config_file_path.is_empty() {
         return String::new();
     }
-    let config_file_extension_less = tspath::remove_file_extension(&options.config_file_path);
-    let build_info_extension_less = if options.out_dir.is_empty() {
-        config_file_extension_less.to_string()
+    // outputpaths.go:253: join the config file name with its extension, then remove the extension. A name such as
+    // `c:.json` is relative, but its stem `c:` is a drive root that would replace `outDir`.
+    let config_file_name = &options.config_file_path;
+    let build_info_file_name = if options.out_dir.is_empty() {
+        config_file_name.clone()
     } else if options.root_dir.is_empty() {
-        tspath::combine_paths(
-            &options.out_dir,
-            &[&tspath::get_base_file_name(config_file_extension_less)],
-        )
+        tspath::combine_paths(&options.out_dir, &[&tspath::get_base_file_name(config_file_name)])
     } else {
-        tspath::resolve_path(
-            &options.out_dir,
-            &[&tspath::get_relative_path_from_directory(
-                &options.root_dir,
-                config_file_extension_less,
-                opts,
-            )],
-        )
+        // outputpaths.go:267: the config file name when the relative path would start with a root.
+        match tspath::relative_path_from_path(
+            &options.root_dir,
+            config_file_name,
+            opts.use_case_sensitive_file_names,
+        ) {
+            Some(relative_path) => tspath::resolve_relative_file(&options.out_dir, &relative_path),
+            None => config_file_name.clone(),
+        }
     };
-    build_info_extension_less + tspath::EXTENSION_TS_BUILD_INFO
+    tspath::remove_file_extension(&build_info_file_name).to_string()
+        + tspath::EXTENSION_TS_BUILD_INFO
 }

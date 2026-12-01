@@ -1,9 +1,9 @@
 # Using tsrs
 
-Install 7.1.0-beta.tsrs2 in your project, then run it in place of `tsc`:
+Install 7.1.0-beta.tsrs3 in your project, then run it in place of `tsc`:
 
 ```sh
-pnpm add -D tsrs@7.1.0-beta.tsrs2
+pnpm add -D tsrs@7.1.0-beta.tsrs3
 pnpm exec tsrs -p path/to/project           # compile
 pnpm exec tsrs -p path/to/project --noEmit  # type check only
 pnpm exec tsrs -p path/to/project --fast    # opt into tsrs performance modes
@@ -11,12 +11,12 @@ pnpm exec tsrs -p . --extendedDiagnostics   # counters and timings
 pnpm exec tsrs --version
 ```
 
-You can also run it without installing it in the project: `pnpm dlx tsrs@7.1.0-beta.tsrs2 -p .`.
+You can also run it without installing it in the project: `pnpm dlx tsrs@7.1.0-beta.tsrs3 -p .`.
 Your existing `tsconfig.json` controls compilation. tsrs emits JavaScript and declarations according to those
 options by default, just like `tsc`; pass `--noEmit` when you only want type checking.
 
 See [TypeScript compatibility](COMPATIBILITY.md) for supported features and known gaps, including unsupported
-commands such as `--init` and `--showConfig`, and [differences from pinned TypeScript](DEFAULTS.md) for detailed
+commands such as `--init`, and [differences from pinned TypeScript](DEFAULTS.md) for detailed
 comparisons.
 
 `tsrs --watch -p .` and `tsrs -b --watch` rebuild when files change, like `tsc`. On Linux a rebuild starts when the
@@ -29,7 +29,7 @@ per watched file; tsrs raises its descriptor limit as far as the system allows a
 
 ## Performance options
 
-**7.1.0-beta.tsrs2** defaults to pinned TypeScript's four checkers, file assignment and checker history, with
+**7.1.0-beta.tsrs3** defaults to pinned TypeScript's four checkers, file assignment and checker history, with
 eager members. Internal optimizations that preserve compiler behavior, including control-flow memoization and
 parallel parsing, remain enabled in both modes.
 
@@ -126,7 +126,7 @@ The launcher installs the appropriate optional `@tsrs/<os>-<arch>[-<libc>]` depe
 See the [compatibility table](COMPATIBILITY.md#what-it-does-and-doesnt-do) for platform support and limitations.
 Set `TSRS_BINARY=/path/to/tsrs` to run a locally built binary through the same launcher.
 
-The package version starts with the TypeScript version it ports: `7.1.0-beta.tsrs2` is the second tsrs release
+The package version starts with the TypeScript version it ports: `7.1.0-beta.tsrs3` is the third tsrs release
 following TypeScript `7.1.0-beta` ([versioning](RELEASING_CRATES.md#versioning)). For a source checkout, `Cargo.toml`
 records the exact TypeScript commit. Follow
 [the reference compiler workflow](../CONTRIBUTING.md#reference-compiler) when reproducing bugs or checking fixes.
@@ -136,7 +136,8 @@ records the exact TypeScript commit. Follow
 - [Editor setup](LSP.md#editor-setup): run the language server with `tsrs --lsp -stdio`.
 - [Type-aware linting](../tools/tsgolint/README.md): `tsrs --lint headless`, or the npm `tsrs-lint` command, is the
   backend `oxlint --type-aware` runs (`OXLINT_TSGOLINT_PATH=node_modules/.bin/tsrs-lint`).
-  `oxlint --type-aware --type-check` also reports the compiler diagnostics of the files oxlint lints
+  `oxlint --type-aware --type-check` also reports TypeScript diagnostics for the files Oxlint selects and global
+  diagnostics on each configured program's tsconfig
   ([details](../tools/tsgolint/README.md#type-checking-in-the-lint-run)).
 - [JavaScript API](NODE_API.md#javascript-api): TypeScript 7's synchronous and asynchronous APIs.
 - [WebAssembly](../npm/tsrs-wasm/README.md): single-threaded compilation in Node and browsers.

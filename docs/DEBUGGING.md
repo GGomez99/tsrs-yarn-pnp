@@ -109,6 +109,10 @@ records output variants under stealing. This is separate from varying checker co
 With work stealing enabled, each checker begins the type-check pass with the files of its queue whose static
 weight exceeds 1/200 of an average checker's share, heaviest first, then the rest in program order (notes/perf-checker-64.md,
 notes/perf-heavy-first-threshold.md); `TSRS_HEAVY_SHARE_DIVISOR=<n>` changes the divisor for experiments.
+Before those come its deep files (import depth at least 95% of the deepest checked file's, plus the files of the same
+checker they import directly), which thieves leave to it, up to half an average share per checker
+(notes/perf-deep-files.md); `TSRS_DEEP_FILES=0` turns this off. `TSRS_FILE_TIMES=<path>` ends each line with the
+file's start, queue and weight, for drawing the pass as a timeline.
 `--checkerCostCache <file>` (opt-in, locality only) balances the checkers on the previous run's per-file CPU times
 (notes/perf-balance.md).
 From 16 checkers on (or 8 for programs with at least 24,000 checked files), the locality placement also counts
@@ -246,7 +250,9 @@ stacks; and on Linux `/proc/self/status` and `/proc/self/smaps` summed into the 
 heap and other anonymous memory, and file-backed pages, with a one-line split `arena used + arena unused resident |
 heap live + heap retained (in pages, outside pages) | stacks | file` (`crates/tsrs_core/src/memsplit.rs`,
 notes/mem-linux-residency-32.md). `TSRS_MEM_SPLIT=purge` also has mimalloc purge its freed memory after `check end`
-(`mi_collect(true)`) and prints the split again. `tools/perf/slackprobe.sh` runs it on the selected GitHub-hosted runner
+(`mi_collect(true)`) and prints the split again. Under `tsc -b` with more than one builder, programs build at once, so
+it prints only at `exit`, without the mimalloc walk (which collects frees on pages other threads own).
+`tools/perf/slackprobe.sh` runs it on the selected GitHub-hosted runner
 with interleaved timed reps when the disabled `.github/workflows/perf-probe.yml.bak` is restored to `perf-probe.yml`
 (`ubuntu-24.04` by default).
 

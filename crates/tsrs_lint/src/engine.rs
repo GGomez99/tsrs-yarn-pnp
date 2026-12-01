@@ -16,7 +16,9 @@ use tsrs_core::tspath;
 use tsrs_core::{
     CompilerOptions, JsxEmit, Locale, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate,
 };
-use tsrs_tsoptions::{ParseConfigHost, ParsedCommandLine};
+use tsrs_tsoptions::{
+    ExtendedConfigCache, ExtendedConfigCacheEntry, ParseConfigHost, ParsedCommandLine,
+};
 use tsrs_vfs::{FS, bundled, cachedvfs, osvfs, wrapvfs};
 
 use crate::payload::{ConfiguredRule, Payload};
@@ -45,6 +47,7 @@ struct Shared {
     // By the name asked for, which is absolute: a command line keeps the spelling it was parsed from.
     references: tsrs_core::collections::SyncMap<String, Option<P<ParsedCommandLine>>>,
     files: tsrs_core::collections::SyncMap<SourceFileParseOptions, Option<P<SourceFile>>>,
+    extended_configs: tsrs_core::collections::SyncMap<tspath::Path, P<ExtendedConfigCacheEntry>>,
     regions: Mutex<Vec<tsrs_core::arena::Region>>,
 }
 
@@ -56,6 +59,30 @@ impl Shared {
         region.trim();
         self.regions.lock().unwrap().push(region);
         value
+    }
+}
+
+impl ExtendedConfigCache for Shared {
+    fn get_extended_config(
+        &self,
+        file_name: &str,
+        path: &tspath::Path,
+        resolution_stack: &[tspath::Path],
+        host: &dyn ParseConfigHost,
+    ) -> P<ExtendedConfigCacheEntry> {
+        if let Some(entry) = self.extended_configs.load(path) {
+            return entry;
+        }
+        let entry = self.keep(0, || {
+            tsrs_tsoptions::parse_extended_config(
+                file_name,
+                path.clone(),
+                resolution_stack,
+                host,
+                Some(self),
+            )
+        });
+        self.extended_configs.load_or_store(path.clone(), entry).0
     }
 }
 
@@ -122,11 +149,12 @@ pub struct ConfigHost {
     cwd: String,
     // The command-line options every tsconfig is parsed with.
     existing_options: Option<CompilerOptions>,
+    shared: Arc<Shared>,
 }
 
 impl ConfigHost {
     pub fn new(fs: Arc<dyn FS>, cwd: String) -> Self {
-        Self { fs, cwd, existing_options: None }
+        Self { fs, cwd, existing_options: None, shared: Arc::default() }
     }
 }
 
@@ -299,7 +327,7 @@ fn run_in_region(
     host: &ConfigHost,
     regions: &RequestRegions,
 ) -> Result<(), String> {
-    let mut programs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut programs: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
     let mut unmatched = Vec::new();
     let mut file_configs = BTreeMap::new();
     let mut timings: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -316,19 +344,31 @@ fn run_in_region(
     let mut config_cache = FxHashMap::default();
     for path in file_configs.keys() {
         let resolved = tspath::get_normalized_absolute_path(path, cwd);
-        if let Some(config_path) = find_tsconfig(&resolved, host, &mut config_cache) {
-            programs.entry(config_path).or_default().push(path.clone());
-        } else {
-            unmatched.push(path.clone());
+        match find_tsconfig_match(&resolved, host, &mut config_cache) {
+            Some((config_path, shadowed)) => {
+                programs.entry(config_path).or_default().push((path.clone(), shadowed));
+            }
+            None => unmatched.push(path.clone()),
         }
     }
+    let shared = Arc::clone(&host.shared);
+    let programs: Vec<(String, Vec<(String, bool)>)> = programs.into_iter().collect();
+    let configs: Vec<Mutex<Option<ParsedCommandLine>>> = programs
+        .iter()
+        .map(|(config_path, _)| {
+            let key =
+                tspath::to_path(config_path, &host.cwd, host.fs.use_case_sensitive_file_names());
+            let config = config_cache.remove(&key).flatten().filter(|config| {
+                config.config_name() == tspath::get_normalized_absolute_path(config_path, &host.cwd)
+            });
+            Mutex::new(config)
+        })
+        .collect();
     drop(config_cache);
-    let shared = Arc::default();
-    let programs: Vec<(String, Vec<String>)> = programs.into_iter().collect();
     let next = AtomicUsize::new(0);
     let linted: Vec<Mutex<Option<Linted>>> = programs.iter().map(|_| Mutex::new(None)).collect();
-    // Each worker's tsconfigs are parsed into a scratch region of its own, kept until the request ends as the
-    // calling thread's is.
+    // What a worker allocates outside its programs' loader regions, such as a tsconfig whose discovery parse it
+    // cannot reuse, goes to a scratch region of its own, kept until the request ends as the calling thread's is.
     let scratch = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for i in 0..program_threads(programs.len()) {
@@ -347,8 +387,10 @@ fn run_in_region(
                         };
                         let mut output = Vec::new();
                         let mut program_timings = BTreeMap::new();
+                        let mut dropped = Vec::new();
                         let result = lint_program(
                             config_path,
+                            configs[index].lock().unwrap().take(),
                             files,
                             payload,
                             options,
@@ -358,8 +400,10 @@ fn run_in_region(
                             &shared,
                             &file_configs,
                             &mut program_timings,
+                            &mut dropped,
                         );
-                        *linted[index].lock().unwrap() = Some((result, output, program_timings));
+                        *linted[index].lock().unwrap() =
+                            Some((result, output, program_timings, dropped));
                     }
                     drop(entered);
                     scratch.lock().unwrap().push(region);
@@ -368,11 +412,19 @@ fn run_in_region(
         }
     });
     // Output in program order, as when the programs ran one after another.
+    let mut had_dropped = false;
     for slot in linted {
-        let (result, output, program_timings) = slot.into_inner().unwrap().unwrap();
+        let (result, output, program_timings, dropped) = slot.into_inner().unwrap().unwrap();
         writer.write_all(&output).map_err(|error| error.to_string())?;
         merge_timings(&mut timings, program_timings);
+        if !dropped.is_empty() {
+            had_dropped = true;
+            unmatched.extend(dropped);
+        }
         result?;
+    }
+    if had_dropped {
+        unmatched.sort();
     }
     if !unmatched.is_empty() {
         let config = tsrs_tsoptions::new_parsed_command_line(
@@ -438,8 +490,8 @@ fn run_in_region(
     Ok(())
 }
 
-/// A program's result, output and rule timings.
-type Linted = (Result<(), String>, Vec<u8>, BTreeMap<String, (u64, u64)>);
+/// A program's result, output, rule timings, and any extension-shadowed files that turned out not to be imported.
+type Linted = (Result<(), String>, Vec<u8>, BTreeMap<String, (u64, u64)>, Vec<String>);
 
 /// Programs linted at once. Each checks on its own checker pool, so a few at a time fill the machine without holding
 /// every program in memory: a quarter of the cores. A set `RAYON_NUM_THREADS` gives each program that many checkers
@@ -456,7 +508,8 @@ fn program_threads(programs: usize) -> usize {
 #[expect(clippy::too_many_arguments, reason = "the request state each program reads")]
 fn lint_program(
     config_path: &str,
-    files: &[String],
+    discovered: Option<ParsedCommandLine>,
+    files: &[(String, bool)],
     payload: &Payload,
     options: Options,
     writer: &mut dyn Write,
@@ -465,26 +518,46 @@ fn lint_program(
     shared: &Arc<Shared>,
     file_configs: &BTreeMap<String, &[ConfiguredRule]>,
     timings: &mut BTreeMap<String, (u64, u64)>,
+    unmatched: &mut Vec<String>,
 ) -> Result<(), String> {
     // Dropped after the program: nothing that outlives a program points into its loader regions.
     let regions = RequestRegions::default();
-    let (config, diagnostics) = tsrs_tsoptions::get_parsed_command_line_of_config_file(
-        config_path,
-        host.existing_options.as_ref(),
-        None,
-        host,
-        None,
+    let (config, diagnostics) = discovered.map_or_else(
+        || {
+            tsrs_tsoptions::get_parsed_command_line_of_config_file(
+                config_path,
+                host.existing_options.as_ref(),
+                None,
+                host,
+                Some(&*host.shared),
+            )
+        },
+        |config| (Some(config), Vec::new()),
     );
+    let has_direct_files = files.iter().any(|(_, shadowed)| !shadowed);
+    let push_shadowed = |unmatched: &mut Vec<String>| {
+        for (name, shadowed) in files {
+            if *shadowed {
+                unmatched.push(name.clone());
+            }
+        }
+    };
     if !diagnostics.is_empty() {
-        for diagnostic in diagnostics {
-            report_config_error(diagnostic, config_path, false, writer)?;
+        push_shadowed(unmatched);
+        if has_direct_files {
+            for diagnostic in diagnostics {
+                report_config_error(diagnostic, config_path, false, writer)?;
+            }
         }
         return Ok(());
     }
     let config = config.ok_or_else(|| format!("couldn't read tsconfig at {config_path}"))?;
     if !config.errors.is_empty() && !options.suppress_program_diagnostics {
-        for diagnostic in &config.errors {
-            report_config_error(*diagnostic, config_path, false, writer)?;
+        push_shadowed(unmatched);
+        if has_direct_files {
+            for diagnostic in &config.errors {
+                report_config_error(*diagnostic, config_path, false, writer)?;
+            }
         }
         return Ok(());
     }
@@ -497,6 +570,17 @@ fn lint_program(
         shared,
     );
     let program_ref = program.program;
+    let mut program_files = Vec::with_capacity(files.len());
+    for (name, shadowed) in files {
+        if *shadowed && program_ref.get_source_file(name).is_none() {
+            unmatched.push(name.clone());
+        } else {
+            program_files.push(name.clone());
+        }
+    }
+    if program_files.is_empty() {
+        return Ok(());
+    }
     let diagnostics = program_ref.get_program_diagnostics();
     if !diagnostics.is_empty() && !options.suppress_program_diagnostics {
         for diagnostic in diagnostics {
@@ -504,7 +588,7 @@ fn lint_program(
         }
         return Ok(());
     }
-    run_program(program_ref, files, payload, options, writer, file_configs, timings)
+    run_program(program_ref, &program_files, payload, options, writer, file_configs, timings)
 }
 
 fn create_program(
@@ -528,7 +612,7 @@ fn create_program(
         cwd,
         fs,
         &bundled::default_lib_path(),
-        None,
+        Some(Arc::clone(shared) as Arc<dyn ExtendedConfigCache + Send>),
         None,
         content_mappers.as_ref().and_then(|mappers| mappers.project.clone()),
     );
@@ -575,26 +659,15 @@ fn run_program(
     }
     let lint_files: Vec<P<SourceFile>> = work.iter().map(|&(file, _)| file).collect();
     let outputs: Vec<Mutex<Vec<u8>>> = work.iter().map(|_| Mutex::new(Vec::new())).collect();
+    let semantic: Vec<Mutex<Vec<P<TsDiagnostic>>>> =
+        work.iter().map(|_| Mutex::new(Vec::new())).collect();
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let pool_timings: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
-    // Every file is type-checked before any rule runs: a rule's type query could otherwise hit an error before the
-    // checking `tsrs --noEmit` does, and record it without a location (a global diagnostic) instead.
-    for rules in [false, true] {
+    let for_each_file = |visit: &FileVisitor| -> Result<(), String> {
         let pooled = program.for_each_checker_group(&lint_files, |checker, index, file| {
             let mut output = Vec::new();
             let mut file_timings = BTreeMap::new();
-            let result = lint_one(
-                program,
-                file,
-                if rules { work[index].1 } else { &[] },
-                !rules,
-                payload,
-                options,
-                checker,
-                &mut output,
-                &mut file_timings,
-            );
-            if let Err(error) = result {
+            if let Err(error) = visit(checker, index, file, &mut output, &mut file_timings) {
                 errors.lock().unwrap().push(error);
             }
             outputs[index].lock().unwrap().extend(output);
@@ -602,53 +675,80 @@ fn run_program(
                 merge_timings(&mut pool_timings.lock().unwrap(), file_timings);
             }
         });
-        if !pooled {
-            return Err("the program has no checker pool".into());
+        if pooled { Ok(()) } else { Err("the program has no checker pool".into()) }
+    };
+    let declarations = payload.report_semantic && program.options().get_emit_declarations();
+    // Every file is type-checked before any rule runs: a rule's type query could otherwise hit an error before the
+    // checking `tsrs --noEmit` does, and record it without a location (a global diagnostic) instead.
+    for_each_file(&|checker, index, file, output, _| {
+        let context = Context::default();
+        if payload.report_syntactic {
+            for diagnostic in program.get_syntactic_diagnostics(&context, Some(file)) {
+                report_type_error(diagnostic, file, output)?;
+            }
+        }
+        if payload.report_semantic {
+            let diagnostics =
+                program.get_semantic_diagnostics_with_checker(&context, checker, file);
+            if declarations {
+                *semantic[index].lock().unwrap() = diagnostics;
+            } else {
+                report_type_errors(&diagnostics, file, output)?;
+            }
+        }
+        Ok(())
+    })?;
+    // As in tsgolint, declaration diagnostics are collected once every listed file is checked.
+    if declarations {
+        for_each_file(&|checker, index, file, output, _| {
+            let mut diagnostics = std::mem::take(&mut *semantic[index].lock().unwrap());
+            diagnostics.extend(program.get_declaration_diagnostics_with_checker(
+                &Context::default(),
+                checker,
+                file,
+            ));
+            report_type_errors(&diagnostics, file, output)
+        })?;
+    }
+    let mut global_output = Vec::new();
+    if payload.report_semantic {
+        let config_file_path = &program.options().config_file_path;
+        for diagnostic in program.get_global_diagnostics(&Context::default()) {
+            report_global_error(diagnostic, config_file_path, &mut global_output)?;
         }
     }
+    for_each_file(&|checker, index, file, output, file_timings| {
+        let configured = work[index].1;
+        // Rules see a content-mapped file's virtual text, whose ranges and fixes do not apply to the file on disk.
+        // oxlint does not send such files.
+        if configured.is_empty() || file.is_content_mapped() {
+            return Ok(());
+        }
+        for diagnostic in lint_file(program, file, configured, options, checker, file_timings)? {
+            emit(&diagnostic, output)?;
+        }
+        Ok(())
+    })?;
     if let Some(error) = errors.into_inner().unwrap().into_iter().next() {
         return Err(error);
     }
     for output in outputs {
         writer.write_all(&output.into_inner().unwrap()).map_err(|error| error.to_string())?;
     }
+    writer.write_all(&global_output).map_err(|error| error.to_string())?;
     merge_timings(timings, pool_timings.into_inner().unwrap());
     Ok(())
 }
 
-fn lint_one(
-    program: &'static Program,
-    file: P<SourceFile>,
-    configured: &[ConfiguredRule],
-    check: bool,
-    payload: &Payload,
-    options: Options,
-    checker: &mut tsrs_checker::Checker,
-    output: &mut Vec<u8>,
-    timings: &mut BTreeMap<String, (u64, u64)>,
-) -> Result<(), String> {
-    let context = Context::default();
-    if check && payload.report_syntactic {
-        for diagnostic in program.get_syntactic_diagnostics(&context, Some(file)) {
-            report_type_error(diagnostic, file, output)?;
-        }
-    }
-    if check && payload.report_semantic {
-        let diagnostics = program.get_semantic_diagnostics_with_checker(&context, checker, file);
-        for diagnostic in tsrs_compiler::sort_and_deduplicate_diagnostics(&diagnostics) {
-            report_type_error(diagnostic, file, output)?;
-        }
-    }
-    // Rules see a content-mapped file's virtual text, whose ranges and fixes do not apply to the file on disk.
-    // oxlint does not send such files.
-    if configured.is_empty() || file.is_content_mapped() {
-        return Ok(());
-    }
-    for diagnostic in lint_file(program, file, configured, options, checker, timings)? {
-        emit(&diagnostic, output)?;
-    }
-    Ok(())
-}
+type FileVisitor<'a> = dyn Fn(
+        &mut tsrs_checker::Checker,
+        usize,
+        P<SourceFile>,
+        &mut Vec<u8>,
+        &mut BTreeMap<String, (u64, u64)>,
+    ) -> Result<(), String>
+    + Sync
+    + 'a;
 
 fn merge_timings(into: &mut BTreeMap<String, (u64, u64)>, from: BTreeMap<String, (u64, u64)>) {
     for (name, (duration, calls)) in from {
@@ -721,12 +821,32 @@ fn lint_file(
     Ok(diagnostics)
 }
 
+// Oxlint shows every type-check diagnostic as an error, so suggestions (which compiler plugins such as Effect's
+// language service add, and which do not fail their `tsc`) stay out. Messages stay in: the checker reports TS1450 as
+// one.
+fn is_suggestion(diagnostic: P<TsDiagnostic>) -> bool {
+    diagnostic.category() == tsrs_diagnostics::Category::Suggestion
+}
+
+fn report_type_errors(
+    diagnostics: &[P<TsDiagnostic>],
+    file: P<SourceFile>,
+    writer: &mut dyn Write,
+) -> Result<(), String> {
+    for diagnostic in tsrs_compiler::sort_and_deduplicate_diagnostics(diagnostics) {
+        report_type_error(diagnostic, file, writer)?;
+    }
+    Ok(())
+}
+
 fn report_type_error(
     diagnostic: P<TsDiagnostic>,
     file: P<SourceFile>,
     writer: &mut dyn Write,
 ) -> Result<(), String> {
-    if diagnostic.file().is_none_or(|f| f.file_name() != file.file_name()) {
+    if diagnostic.file().is_none_or(|f| f.file_name() != file.file_name())
+        || is_suggestion(diagnostic)
+    {
         return Ok(());
     }
     emit(
@@ -738,6 +858,31 @@ fn report_type_error(
                 help: String::new(),
             },
             file_path: Some(file.file_name().into()),
+            category: Some(diagnostic.category().name().to_owned()),
+            ..Default::default()
+        },
+        writer,
+    )
+}
+
+// Global diagnostics have no file, so tsgolint reports them against the program's tsconfig, without a range.
+fn report_global_error(
+    diagnostic: P<TsDiagnostic>,
+    config_file_path: &str,
+    writer: &mut dyn Write,
+) -> Result<(), String> {
+    if is_suggestion(diagnostic) {
+        return Ok(());
+    }
+    emit(
+        &Diagnostic {
+            message: RuleMessage {
+                id: format!("TS{}", diagnostic.code()),
+                description: message_text(diagnostic)?,
+                help: String::new(),
+            },
+            file_path: (!config_file_path.is_empty()).then(|| config_file_path.to_owned()),
+            category: Some(diagnostic.category().name().to_owned()),
             ..Default::default()
         },
         writer,
@@ -816,9 +961,21 @@ pub fn find_tsconfig(
     host: &ConfigHost,
     configs: &mut FxHashMap<tspath::Path, Option<ParsedCommandLine>>,
 ) -> Option<String> {
+    find_tsconfig_match(file, host, configs).map(|(path, _)| path)
+}
+
+/// Finds the tsconfig covering `file`. Returns `(config_path, shadowed)`, where `shadowed` is `true` when the file
+/// matched the config's `include`/`exclude` globs but was omitted from `file_names()` solely because a same-stem file
+/// with a higher-priority extension (e.g. `foo.ts` alongside `foo.tsx`) was included.
+fn find_tsconfig_match(
+    file: &str,
+    host: &ConfigHost,
+    configs: &mut FxHashMap<tspath::Path, Option<ParsedCommandLine>>,
+) -> Option<(String, bool)> {
     let mut next = compute_config_file_name(file, false, host);
     let mut visited = FxHashSet::default();
     let file_path = tspath::to_path(file, &host.cwd, host.fs.use_case_sensitive_file_names());
+    let mut shadowed_match: Option<String> = None;
     while let Some(config_path) = next {
         let mut queue = VecDeque::from([config_path.clone()]);
         let mut disable_solution_searching = false;
@@ -834,7 +991,7 @@ pub fn find_tsconfig(
                     host.existing_options.as_ref(),
                     None,
                     host,
-                    None,
+                    Some(&*host.shared),
                 );
                 if !diagnostics.is_empty() {
                     return None;
@@ -854,19 +1011,25 @@ pub fn find_tsconfig(
                         .compiler_options()
                         .is_none_or(|options| !options.composite.is_true())
                         || config.possibly_matches_file_name(file))
-                    && config.file_names_by_path().contains_key(&file_path)
                 {
-                    return Some(path);
+                    if config.file_names_by_path().contains_key(&file_path) {
+                        return Some((path, false));
+                    }
+                    if shadowed_match.is_none()
+                        && config.extension_shadowed_file_names_by_path().contains_key(&file_path)
+                    {
+                        shadowed_match = Some(path);
+                    }
                 }
                 queue.extend(config.resolved_project_reference_paths().iter().cloned());
             }
         }
         if disable_solution_searching {
-            return None;
+            return shadowed_match.map(|path| (path, true));
         }
         next = compute_config_file_name(&config_path, true, host);
     }
-    None
+    shadowed_match.map(|path| (path, true))
 }
 
 fn compute_config_file_name(file: &str, skip_directory: bool, host: &ConfigHost) -> Option<String> {

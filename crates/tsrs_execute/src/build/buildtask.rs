@@ -28,6 +28,12 @@ use crate::tsc::{
     emit_and_report_statistics,
 };
 
+// tsrs-only: the smallest loader round a project sends to the worker pool while other builders share it
+// (`ProgramOptions::min_parallel_round_files`); a smaller round is parsed on the builder thread. Under `-b` most rounds
+// are a few files, and handing each one to the pool costs more than parsing it. Parsing every round on the builder
+// thread was no faster than this.
+const SHARED_POOL_MIN_PARALLEL_ROUND: usize = 128;
+
 // tsrs-only (watch mode): the most changed paths a cycle can have and still reparse one file (`single_changed_file`).
 const MAX_ONE_FILE_CHANGES: usize = 256;
 
@@ -621,6 +627,19 @@ impl BuildTask {
         compiler_host: &Arc<dyn tsrs_compiler::CompilerHost>,
     ) -> Option<&'static tsrs_compiler::Program> {
         let changed = self.single_changed_file(orchestrator, previous, compiler_host.fs())?;
+        // The config of a referenced project was read again since `previous` was built (`reset_config`, or a new file
+        // list): `reuse_program` keeps the references and the diagnostics of `previous`, so build a new program, which
+        // checks the references again (Go `verifyProjectReferences`) and maps their outputs with the new config.
+        let mut reference_changed = false;
+        previous.range_resolved_project_reference(|path, config, parent, index| {
+            let file_name = &parent.resolved_project_reference_paths()[index];
+            reference_changed =
+                compiler_host.get_resolved_project_reference(file_name, path.clone()) != config;
+            !reference_changed
+        });
+        if reference_changed {
+            return None;
+        }
         match previous.reuse_program(&changed, Arc::clone(compiler_host), None, None) {
             (Some(program), _, true) => Some(program),
             _ => None,
@@ -792,6 +811,9 @@ impl BuildTask {
                 watch && orchestrator.opts.testing.is_none();
             regions = frees.then(|| Arc::new(tsrs_compiler::ProgramRegions::default()));
             program_options.regions.clone_from(&regions);
+            if orchestrator.builder_count() > 1 {
+                program_options.min_parallel_round_files = SHARED_POOL_MIN_PARALLEL_ROUND;
+            }
             new_program(program_options)
         });
         self.built_program.store(true, Ordering::SeqCst);

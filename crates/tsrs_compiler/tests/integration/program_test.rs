@@ -143,6 +143,41 @@ fn config_for(files: &[(&str, &str)]) -> P<tsoptions::ParsedCommandLine> {
     P::new(config.unwrap())
 }
 
+#[test]
+fn program_emit_returns_the_maps_written_for_javascript_and_declarations() {
+    let files = [
+        (
+            "/src/tsconfig.json",
+            r#"{"compilerOptions":{"noLib":true,"target":"esnext","sourceMap":true,"declaration":true,"declarationMap":true},"files":["a.ts"]}"#,
+        ),
+        ("/src/a.ts", "export const word = \"📚\";"),
+    ];
+    let emit = |collect| {
+        let host = host_for(&files);
+        let program = new_program(ProgramOptions::new(config_for(&files), Arc::clone(&host)));
+        let ctx = Context::default();
+        let options = tsrs_compiler::EmitOptions::default();
+        let result = if collect {
+            program.emit(&ctx, &options)
+        } else {
+            program.emit_with_map_data(&ctx, &options, false)
+        };
+        let outputs =
+            ["/src/a.js.map", "/src/a.d.ts.map"].map(|path| host.fs().read_file(path).unwrap());
+        for map in &result.source_maps {
+            let written = host.fs().read_file(&format!("{}.map", map.generated_file)).unwrap();
+            let json = tsrs_core::json::unmarshal(&written).unwrap();
+            assert_eq!(map.source_map, tsrs_sourcemap::RawSourceMap::from_json(&json).unwrap());
+        }
+        (outputs, result.source_maps.len())
+    };
+    let (api_output, api_maps) = emit(true);
+    let (file_output, file_maps) = emit(false);
+    assert_eq!(api_maps, 2);
+    assert_eq!(file_maps, 0);
+    assert_eq!(api_output, file_output);
+}
+
 // A pool outside the built-in one: hands out checkers through `CheckerHandle::from_raw` and takes them back on
 // release, like the project system's pool.
 struct TestPool {
@@ -545,4 +580,69 @@ fn repeated_js_and_declaration_emit_with_shared_context() {
     written.lock().unwrap().clear();
     program.emit(&Context::default(), &options);
     assert_eq!(*written.lock().unwrap(), first);
+}
+
+// With project references and the source of referenced projects (the linter and the language server), module
+// resolution goes through the dts faking host, whose file system panics in `get_accessible_entries`. tsrs listed the
+// `types: ["*"]` type roots through that host and panicked with "should not be called by resolver"; Go lists them
+// with the compiler host's file system (fileloader.go:293).
+#[test]
+fn wildcard_types_with_project_reference_sources() {
+    let files = [
+        (
+            "/src/tsconfig.json",
+            r#"{"compilerOptions":{"noLib":true,"types":["*"]},"files":["index.ts"],"references":[{"path":"./ref"}]}"#,
+        ),
+        ("/src/index.ts", "export const value: number = fake;"),
+        (
+            "/src/ref/tsconfig.json",
+            r#"{"compilerOptions":{"composite":true,"noLib":true},"files":["index.ts"]}"#,
+        ),
+        ("/src/ref/index.ts", "export const reference = 1;"),
+        ("/src/node_modules/@types/fake/index.d.ts", "declare const fake: number;"),
+        (
+            "/src/node_modules/@types/fake/package.json",
+            r#"{"name":"@types/fake","version":"1.0.0","types":"index.d.ts"}"#,
+        ),
+    ];
+    let mut options = ProgramOptions::new(config_for(&files), host_for(&files));
+    options.use_source_of_project_reference = true;
+    let program = new_program(options);
+    let mut file_names: Vec<_> =
+        program.get_source_files().iter().map(|file| file.file_name()).collect();
+    file_names.sort_unstable();
+    assert_eq!(file_names, ["/src/index.ts", "/src/node_modules/@types/fake/index.d.ts"]);
+    assert_eq!(program.get_program_diagnostics(), [] as [tsrs_core::P<tsrs_ast::Diagnostic>; 0]);
+}
+
+#[test]
+fn a_declaration_piece_returns_its_cached_diagnostics() {
+    let files = [
+        (
+            "/src/tsconfig.json",
+            r#"{"compilerOptions":{"noLib":true,"strict":true},"files":["types.d.ts","augment.d.ts"]}"#,
+        ),
+        (
+            "/src/types.d.ts",
+            "interface Base { job: string }\ninterface Service extends Base {}\ninterface Options<T> {}\ninterface Other<T> {}",
+        ),
+        (
+            "/src/augment.d.ts",
+            "interface Service { job?: string }\ninterface Options<U> {}\ninterface Other<U> {}",
+        ),
+    ];
+    let program = new_program(ProgramOptions::new(config_for(&files), host_for(&files)));
+    program.bind_source_files();
+    let ctx = Context::default();
+    let types = program.get_source_file("/src/types.d.ts").unwrap();
+    let augment = program.get_source_file("/src/augment.d.ts").unwrap();
+    let mut worker = tsrs_checker::new_checker(program);
+    worker.get_diagnostics_exported(&ctx, augment);
+    let (diagnostics, _) = worker.check_source_file_piece(&ctx, types, 1..3);
+    let reports: Vec<_> = diagnostics.iter().map(|d| (d.file(), d.pos(), d.code())).collect();
+    let name_pos = |name| types.text().find(name).map(|i| i as u32);
+    assert_eq!(
+        reports,
+        [(Some(types), name_pos("Service"), 2430), (Some(types), name_pos("Options"), 2428),]
+    );
 }

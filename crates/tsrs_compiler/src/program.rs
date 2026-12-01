@@ -83,6 +83,11 @@ pub struct ProgramOptions {
     /// tsrs-only: `reuse_program` may replace a file that has synthetic imports (JSX runtime, import helpers) when
     /// its new version needs the same ones. Off, an edit of such a file is Go's full rebuild.
     pub reuse_synthetic_imports: bool,
+    /// tsrs-only: the smallest loader round (files to parse at one dependency level) that goes to the worker pool;
+    /// a smaller round is parsed on the calling thread (filesparser.rs `prefetch`). `tsc -b` raises it when several
+    /// builders share the pool: most of a project's rounds are then a few files, and handing each one to the pool
+    /// cost more than parsing it.
+    pub min_parallel_round_files: usize,
 }
 
 impl ProgramOptions {
@@ -104,6 +109,7 @@ impl ProgramOptions {
             checker_diagnostic_regions: false,
             regions: None,
             reuse_synthetic_imports: false,
+            min_parallel_round_files: 2,
         }
     }
 
@@ -131,6 +137,7 @@ impl ProgramOptions {
             checker_diagnostic_regions: false,
             regions: config.regions.map(|_| Arc::default()),
             reuse_synthetic_imports: false,
+            min_parallel_round_files: 2,
         }
     }
 
@@ -425,10 +432,8 @@ impl Program {
         origin: P<SourceFile>,
         ref_: P<FileReference>,
     ) -> Option<P<SourceFile>> {
-        let file_name = tspath::resolve_path(
-            &tspath::get_directory_path(origin.file_name()),
-            &[&ref_.file_name],
-        );
+        let file_name =
+            tspath::resolve_file(&tspath::get_directory_path(origin.file_name()), &ref_.file_name);
         let supported_extensions_base = tsoptions::get_supported_extensions(
             Some(&self.options()),
             &self.command_line().content_mapper_extensions(),
@@ -532,9 +537,12 @@ pub fn new_program(opts: ProgramOptions) -> &'static Program {
     let host = Arc::clone(&opts.host);
     let mut p = Program {
         opts: opts.program_config(),
-        // Go's NewProgram never sets `comparePathsOptions`: it is the zero value (no current directory,
-        // case-insensitive), which e.g. makes IsGlobalTypingsFile false when no typings location is set.
-        compare_paths_options: tsrs_core::tspath::ComparePathsOptions::default(),
+        // Go's NewProgram compares paths with the host's case sensitivity (`caseSensitivity`), which has no current
+        // directory. So IsGlobalTypingsFile is false when no typings location is set.
+        compare_paths_options: tsrs_core::tspath::ComparePathsOptions {
+            use_case_sensitive_file_names: host.fs().use_case_sensitive_file_names(),
+            current_directory: String::new(),
+        },
         resolution_host: crate::projectreferencefilemapper::resolution_host_for(Arc::clone(&host)),
         host,
         resolution_data,
@@ -2186,9 +2194,10 @@ impl Program {
                 })
                 .map(|f| f.file_name().to_string())
                 .collect();
+            // program.go:1252 passes p.BaseDirectory(), the config's base directory, not the working directory.
             let dir59 = outputpaths::get_computed_common_source_directory(
                 &emitted_files,
-                self.get_current_directory(),
+                self.opts.config.get_current_directory(),
                 self.use_case_sensitive_file_names(),
             );
             if !dir59.is_empty()
@@ -2617,6 +2626,22 @@ impl Program {
             }
         };
         filter_and_sort_diagnostics(&result)
+    }
+
+    // tsgolint patches/0007 GetDeclarationDiagnosticsForFiles: one file's `GetDeclarationDiagnostics`, with the
+    // checker that owns it.
+    /// Collects a file's declaration diagnostics using an exclusively borrowed checker for this program.
+    pub fn get_declaration_diagnostics_with_checker(
+        &'static self,
+        ctx: &Context,
+        c: &mut Checker,
+        source_file: P<SourceFile>,
+    ) -> Vec<P<Diagnostic>> {
+        filter_and_sort_diagnostics(&self.get_declaration_diagnostics_for_file(
+            ctx,
+            Some(c),
+            source_file,
+        ))
     }
 
     // program.go:1626. `c` is the file's checker when the caller already holds it (Go `newEmitHost` takes it from
@@ -3139,12 +3164,14 @@ impl Program {
     }
 
     pub fn explain_files(&self, w: &mut dyn Write) {
+        // program.go:2158: the absolute name when the relative path would start with a root.
         let to_relative_file_name = |file_name: &str| {
-            tspath::get_relative_path_from_directory(
+            tspath::relative_path_from_path(
                 self.get_current_directory(),
                 file_name,
-                &self.compare_paths_options,
+                self.use_case_sensitive_file_names(),
             )
+            .unwrap_or_else(|| file_name.to_string())
         };
         let mut files_explained = 0usize;
         let mut explain_file = |file_name: &str, path: &Path, files_explained: &mut usize| {

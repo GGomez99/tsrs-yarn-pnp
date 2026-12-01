@@ -769,8 +769,9 @@ fn check_optional_chain(context: &mut RuleContext<'_>, node: P<Node>) {
     if expression.kind() == Kind::CallExpression
         && let Some(function_type) =
             get_resolved_type(context, expression.as_call_expression().expression)
+        && function_type.flags().intersects(TypeFlags::Union)
     {
-        for &part in union_type_parts(&function_type) {
+        for &part in function_type.types() {
             if part.flags().intersects(TypeFlags::Null | TypeFlags::Undefined | TypeFlags::Void) {
                 continue;
             }
@@ -1037,9 +1038,13 @@ fn has_possibly_non_nullish_indexed_read(context: &mut RuleContext<'_>, node: P<
         return false;
     };
     let flow_type = context.checker.get_flow_type_of_reference(node, read_type);
-    union_type_parts(&flow_type).iter().any(|part| {
-        !part.flags().intersects(TypeFlags::Null | TypeFlags::Undefined | TypeFlags::Void)
-    })
+    union_type_parts(&flow_type).iter().any(|&part| !is_always_nullish_type(part))
+}
+
+fn is_always_nullish_type(t: P<Type>) -> bool {
+    union_type_parts(&t)
+        .iter()
+        .all(|part| part.flags().intersects(TypeFlags::Null | TypeFlags::Undefined))
 }
 
 fn check_node(
@@ -1149,9 +1154,7 @@ fn check_node_for_nullish(context: &mut RuleContext<'_>, node: P<Node>) {
         context.report_node(node, message);
         return;
     }
-    if t.flags().intersects(TypeFlags::Null | TypeFlags::Undefined | TypeFlags::Void)
-        && !has_possibly_non_nullish_indexed_read(context, node)
-    {
+    if is_always_nullish_type(t) && !has_possibly_non_nullish_indexed_read(context, node) {
         let Some(message) = typed_message(context, t, node, MessageId::AlwaysNullish, false) else {
             return;
         };
@@ -1244,32 +1247,12 @@ fn check_if_bool_expression_is_necessary_conditional(
     }
 }
 
-fn check_predicate_function(context: &mut RuleContext<'_>, node: P<Node>, check_guards: bool) {
+fn check_predicate_function(context: &mut RuleContext<'_>, node: P<Node>) {
     let function_type = context.checker.get_type_at_location(node);
+    let mut report_type = None;
+    let mut has_truthy_return = false;
+    let mut has_falsy_return = false;
     for &signature in context.checker.get_signatures_of_type(function_type, SignatureKind::Call) {
-        if let Some(predicate) = context.checker.get_type_predicate_of_signature_exported(signature)
-            && check_guards
-            && let Some(index) = predicate.parameter_index()
-            && let Some(&parameter) = signature.parameters().get(index)
-        {
-            let parameter_type = context.checker.get_type_of_symbol_exported(parameter);
-            if matches!(predicate.kind(), TypePredicateKind::Identifier | TypePredicateKind::This)
-                && let Some(predicate_type) = predicate.type_()
-                && context.checker.is_type_assignable_to_exported(parameter_type, predicate_type)
-            {
-                let Some(message) = guard_message(context, parameter_type, predicate_type) else {
-                    return;
-                };
-                let report = parameter
-                    .value_declaration()
-                    .filter(|&declaration| {
-                        ast::get_source_file_of_node(declaration) == Some(context.source_file)
-                    })
-                    .unwrap_or(node);
-                context.report_node(report, message);
-                return;
-            }
-        }
         let mut return_type = context.checker.get_return_type_of_signature(signature);
         if return_type.flags().intersects(TypeFlags::TypeParameter) {
             return_type = context
@@ -1277,21 +1260,36 @@ fn check_predicate_function(context: &mut RuleContext<'_>, node: P<Node>, check_
                 .get_constraint_of_type_parameter_exported(return_type)
                 .unwrap_or(return_type);
         }
+        report_type.get_or_insert(return_type);
         let (truthy, falsy) = check_type_condition(return_type);
-        let literal = matches!(node.kind(), Kind::ArrowFunction | Kind::FunctionExpression);
-        let report_node = if literal { node.body().unwrap_or(node) } else { node };
-        if truthy || falsy {
-            let id = match (truthy, literal) {
-                (true, true) => MessageId::AlwaysTruthy,
-                (true, false) => MessageId::AlwaysTruthyFunc,
-                (false, true) => MessageId::AlwaysFalsy,
-                (false, false) => MessageId::AlwaysFalsyFunc,
-            };
-            let Some(message) = typed_message(context, return_type, report_node, id, true) else {
-                return;
-            };
-            context.report_node(report_node, message);
+        has_falsy_return |= !truthy;
+        has_truthy_return |= !falsy;
+        if has_truthy_return && has_falsy_return {
+            return;
         }
+    }
+    let Some(report_type) = report_type else {
+        return;
+    };
+    let id =
+        if has_falsy_return { MessageId::AlwaysFalsyFunc } else { MessageId::AlwaysTruthyFunc };
+    let Some(message) = typed_message(context, report_type, node, id, true) else {
+        return;
+    };
+    context.report_node(node, message);
+}
+
+fn inline_predicate_return_expression(node: P<Node>) -> Option<P<Node>> {
+    if !matches!(node.kind(), Kind::ArrowFunction | Kind::FunctionExpression) {
+        return None;
+    }
+    let body = node.body()?;
+    if body.kind() != Kind::Block {
+        return Some(body);
+    }
+    match body.as_block().statements.nodes() {
+        [statement] if statement.kind() == Kind::ReturnStatement => statement.expression(),
+        _ => None,
     }
 }
 
@@ -1486,7 +1484,12 @@ impl Rule for NoUnnecessaryCondition {
                 if utils::is_array_method_call_with_predicate(context.checker, node)
                     && let Some(&argument) = node.as_call_expression().arguments().nodes().first()
                 {
-                    check_predicate_function(context, argument, self.check_type_predicates);
+                    let argument = ast::skip_parentheses(argument);
+                    if let Some(returned) = inline_predicate_return_expression(argument) {
+                        check_node(context, returned, self.check_type_predicates, false, None);
+                    } else {
+                        check_predicate_function(context, argument);
+                    }
                 }
                 self.check_type_predicate_call_expression(context, node);
             }

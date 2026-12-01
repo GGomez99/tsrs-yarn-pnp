@@ -2,15 +2,26 @@ use tsrs_ast::{self as ast, Kind, Node, Symbol};
 use tsrs_checker::Checker;
 use tsrs_core::P;
 
-use crate::protocol::{Fix, Range, RuleMessage};
+use crate::protocol::{Fix, Range, RuleMessage, Suggestion};
 use crate::rule::{Listener, Rule, RuleContext, trim_node_range};
-use crate::utils::{get_constrained_type_at_location, quote_single_string_literal};
+use crate::utils::{
+    get_constant_variable_initializer, get_constrained_type_at_location, get_type_name,
+    quote_single_string_literal,
+};
 
 pub struct PreferIncludes;
 
 fn build_prefer_includes_message() -> RuleMessage {
     RuleMessage {
         id: "preferIncludes".into(),
+        description: "Use 'includes()' method instead.".into(),
+        ..Default::default()
+    }
+}
+
+fn build_prefer_includes_suggestion_message() -> RuleMessage {
+    RuleMessage {
+        id: "preferIncludesSuggestion".into(),
         description: "Use 'includes()' method instead.".into(),
         ..Default::default()
     }
@@ -140,6 +151,11 @@ fn extract_reg_exp_constructor_pattern(node: P<Node>) -> &'static str {
     if argument.kind() != Kind::StringLiteral {
         return "";
     }
+    if node.arguments().get(1).is_some_and(|&flags| {
+        flags.kind() != Kind::StringLiteral || !flags.as_string_literal().text().is_empty()
+    }) {
+        return "";
+    }
     let pattern = argument.as_string_literal().text();
     if !is_valid_simple_literal_pattern(pattern) {
         return "";
@@ -148,18 +164,7 @@ fn extract_reg_exp_constructor_pattern(node: P<Node>) -> &'static str {
 }
 
 fn resolve_variable_pattern(checker: &mut Checker, node: P<Node>) -> &'static str {
-    if !ast::is_identifier(node) {
-        return "";
-    }
-    let Some(declaration) =
-        checker.get_symbol_at_location_exported(node).and_then(|symbol| symbol.value_declaration())
-    else {
-        return "";
-    };
-    if declaration.kind() != Kind::VariableDeclaration {
-        return "";
-    }
-    let Some(initializer) = declaration.initializer() else {
+    let Some(initializer) = get_constant_variable_initializer(checker, node) else {
         return "";
     };
     let pattern = extract_regex_literal_pattern(initializer);
@@ -336,7 +341,8 @@ impl PreferIncludes {
         if expression.kind() != Kind::PropertyAccessExpression {
             return;
         }
-        let name = expression.as_property_access_expression().name();
+        let property = expression.as_property_access_expression();
+        let name = property.name();
         if !ast::is_identifier(name) || name.text() != "indexOf" {
             return;
         }
@@ -352,7 +358,7 @@ impl PreferIncludes {
             return;
         }
         let file = context.source_file;
-        context.report_node_with_fixes(node, build_prefer_includes_message(), || {
+        let build_fixes = || {
             let mut fixes = vec![
                 Fix { range: trim_node_range(file, name), text: "includes".into() },
                 Fix {
@@ -368,7 +374,19 @@ impl PreferIncludes {
                 fixes.push(Fix { range: Range { pos: start, end: start }, text: "!".into() });
             }
             fixes
-        });
+        };
+        let receiver_type = context.checker.get_type_at_location(property.expression);
+        let use_auto_fix = get_type_name(context.checker, receiver_type) == "string";
+        if use_auto_fix {
+            context.report_node_with_fixes(node, build_prefer_includes_message(), build_fixes);
+        } else {
+            context.report_node_with_suggestions(node, build_prefer_includes_message(), || {
+                vec![Suggestion {
+                    message: build_prefer_includes_suggestion_message(),
+                    fixes: build_fixes(),
+                }]
+            });
+        }
     }
 }
 
