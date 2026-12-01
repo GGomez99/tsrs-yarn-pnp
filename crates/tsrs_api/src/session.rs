@@ -407,7 +407,22 @@ impl Session {
             entry.1 -= 1;
             if entry.1 == 0 { snapshots.remove(&handle) } else { None }
         };
-        drop(removed);
+        if let Some((sd, _)) = removed
+            && let Ok(sd) = Arc::try_unwrap(sd)
+        {
+            let had_projects = !sd.snapshot.project_collection.projects().is_empty();
+            drop(sd);
+            if had_projects {
+                // Programs and checkers are allocated on worker-pool threads and freed here on the
+                // API handler thread; collecting on the pool threads reclaims cross-thread frees so
+                // mimalloc can purge empty segments across long-lived snapshot chains.
+                if !tsrs_core::NO_THREADS {
+                    tsrs_compiler::worker_pool()
+                        .broadcast(|_| tsrs_core::memsplit::heap_collect(true));
+                }
+                tsrs_core::memsplit::heap_collect(true);
+            }
+        }
         Ok(())
     }
 

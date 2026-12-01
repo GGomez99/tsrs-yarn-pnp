@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -8,35 +10,96 @@ use zip::ZipArchive;
 
 use crate::{Entries, FS, FileInfo, FileMode};
 
+/// Default raw-zip byte budget for `PnpVfs`'s archive cache (128 MiB).
+const DEFAULT_MAX_ZIP_CACHE_BYTES: usize = 128 << 20;
+
+#[derive(Default)]
+struct ZipCache {
+    entries: FxHashMap<String, Arc<ZipArchiveData>>,
+    total_bytes: usize,
+}
+
+impl ZipCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn insert(&mut self, path: &str, archive: &Arc<ZipArchiveData>, max_bytes: usize) {
+        if let Some(previous) = self.entries.insert(path.to_string(), Arc::clone(archive)) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.byte_size);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(archive.byte_size);
+
+        while self.total_bytes > max_bytes && self.entries.len() > 1 {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(key, _)| key.as_str() != path)
+                .min_by(|(a_key, a_val), (b_key, b_val)| {
+                    // Relaxed: recency hint for LRU eviction only; no synchronization depends on it.
+                    let a_used = a_val.last_used.load(Ordering::Relaxed);
+                    // Relaxed: recency hint for LRU eviction only; no synchronization depends on it.
+                    let b_used = b_val.last_used.load(Ordering::Relaxed);
+                    a_used.cmp(&b_used).then_with(|| a_key.as_str().cmp(b_key.as_str()))
+                })
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            }
+        }
+    }
+}
+
 /// A filesystem overlay that reads files from Yarn Plug'n'Play zip archives.
 pub struct PnpVfs<F: FS> {
     fs: F,
-    zip_cache: Mutex<FxHashMap<String, Arc<ZipArchiveData>>>,
+    zip_cache: RwLock<ZipCache>,
+    access_clock: AtomicU64,
+    max_cache_bytes: usize,
 }
 
 impl<F: FS> PnpVfs<F> {
     pub fn new(fs: F) -> Self {
-        Self { fs, zip_cache: Mutex::new(FxHashMap::default()) }
+        Self::with_max_cache_bytes(fs, DEFAULT_MAX_ZIP_CACHE_BYTES)
+    }
+
+    /// Creates a `PnpVfs` with an explicit raw-byte budget for cached zip archives.
+    pub fn with_max_cache_bytes(fs: F, max_cache_bytes: usize) -> Self {
+        Self {
+            fs,
+            zip_cache: RwLock::new(ZipCache::default()),
+            access_clock: AtomicU64::new(1),
+            max_cache_bytes,
+        }
     }
 
     /// Drops cached archives so later reads observe the current archive contents.
     pub fn clear_cache(&self) {
-        self.zip_cache.lock().unwrap().clear();
+        self.zip_cache.write().unwrap().clear();
     }
 
     fn load_archive(&self, path: &str) -> Option<Arc<ZipArchiveData>> {
         let stamp = archive_stamp(&self.fs, path);
-        let mut cache = self.zip_cache.lock().unwrap();
-        if let Some(archive) = cache.get(path)
-            && archive.stamp == stamp
         {
-            return Some(Arc::clone(archive));
+            let cache = self.zip_cache.read().unwrap();
+            if let Some(archive) = cache.entries.get(path)
+                && archive.stamp == stamp
+            {
+                archive.touch(&self.access_clock);
+                return Some(Arc::clone(archive));
+            }
         }
 
         // An archive whose size or modification time moved is read again, so a manifest that was
         // refreshed onto a new install never keeps answering from the readers of the old one.
+        // Read and parse outside the cache lock so concurrent threads can load distinct archives.
         let archive = Arc::new(ZipArchiveData::new(self.fs.read_file_bytes(path)?, stamp)?);
-        cache.insert(path.to_string(), Arc::clone(&archive));
+        archive.touch(&self.access_clock);
+        self.zip_cache.write().unwrap().insert(path, &archive, self.max_cache_bytes);
         Some(archive)
     }
 
@@ -169,7 +232,7 @@ impl<F: FS> FS for PnpVfs<F> {
         let realpath = match self.zip_location(&path) {
             Ok(Some(location)) => location.realpath(),
             Ok(None) => self.fs.realpath(&path),
-            Err(()) => return path,
+            Err(()) => return path.into_owned(),
         };
         make_virtual_path(virtual_path, &realpath)
     }
@@ -210,6 +273,8 @@ struct ZipArchiveData {
     /// The archive with its central directory already parsed. A clone shares that parse, so a read
     /// does not walk the whole directory again to find one entry.
     archive: ZipArchive<Cursor<Arc<[u8]>>>,
+    byte_size: usize,
+    last_used: AtomicU64,
     stamp: ArchiveStamp,
     files: FxHashMap<String, ZipEntry>,
     directories: FxHashMap<String, FileMode>,
@@ -217,11 +282,19 @@ struct ZipArchiveData {
 }
 
 impl ZipArchiveData {
+    fn touch(&self, clock: &AtomicU64) {
+        // Relaxed: monotonic recency hint for LRU eviction only; no synchronization depends on it.
+        let tick = clock.fetch_add(1, Ordering::Relaxed);
+        // Relaxed: monotonic recency hint for LRU eviction only; no synchronization depends on it.
+        self.last_used.store(tick, Ordering::Relaxed);
+    }
+
     #[expect(
         clippy::iter_over_hash_type,
         reason = "Archive entries are sorted before they are returned, so hash iteration order is not observable."
     )]
     fn new(bytes: Vec<u8>, stamp: ArchiveStamp) -> Option<Self> {
+        let byte_size = bytes.len();
         let bytes: Arc<[u8]> = bytes.into();
         let mut zip = ZipArchive::new(Cursor::new(Arc::clone(&bytes))).ok()?;
         let repeated_names = repeated_central_directory_names(&bytes, zip.central_directory_start());
@@ -300,7 +373,15 @@ impl ZipArchiveData {
             entries.symlinks = Some(FxHashSet::default());
         }
 
-        Some(Self { archive: zip, stamp, files, directories, accessible_entries })
+        Some(Self {
+            archive: zip,
+            byte_size,
+            last_used: AtomicU64::new(0),
+            stamp,
+            files,
+            directories,
+            accessible_entries,
+        })
     }
 
     fn file_exists(&self, path: &str) -> bool {
@@ -470,8 +551,15 @@ fn normalize_archive_name(path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn resolve_virtual(path: &str) -> (String, Option<VirtualPath>) {
-    let path = path.replace(char::from(92), "/");
+fn resolve_virtual(path: &str) -> (Cow<'_, str>, Option<VirtualPath>) {
+    if !path.contains(char::from(92)) && !path.contains("/__virtual__/") {
+        return (Cow::Borrowed(path), None);
+    }
+    let path = if path.contains(char::from(92)) {
+        Cow::Owned(path.replace(char::from(92), "/"))
+    } else {
+        Cow::Borrowed(path)
+    };
     let Some((base, rest)) = path.split_once("/__virtual__/") else {
         return (path, None);
     };
@@ -509,7 +597,7 @@ fn resolve_virtual(path: &str) -> (String, Option<VirtualPath>) {
     } else {
         format!("{}/__virtual__", base.trim_end_matches('/'))
     };
-    (resolved, Some(VirtualPath { base: virtual_base, hash: hash.to_string() }))
+    (Cow::Owned(resolved), Some(VirtualPath { base: virtual_base, hash: hash.to_string() }))
 }
 
 struct VirtualPath {

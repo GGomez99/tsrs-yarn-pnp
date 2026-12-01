@@ -67,3 +67,51 @@ fn failed_api_update_preserves_flushed_host_changes() {
     assert!(!Arc::ptr_eq(&session.snapshot(), &base_snapshot));
     session.close();
 }
+
+#[test]
+fn api_close_projects_evicts_unused_cached_disk_files() {
+    let session = setup(&[
+        ("/shared/common.ts", "export const shared = 1;"),
+        ("/pkg-a/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
+        ("/pkg-a/src/a.ts", "import { shared } from '../../shared/common'; export const a = shared;"),
+        ("/pkg-b/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
+        ("/pkg-b/src/b.ts", "import { shared } from '../../shared/common'; export const b = shared;"),
+    ]);
+
+    let snap1 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                open_projects: Some(new_set_from_items(["/pkg-a/tsconfig.json".to_string()])),
+                ..Default::default()
+            })),
+        )
+        .expect("opening pkg-a should succeed");
+    assert!(snap1.has_cached_disk_file("/pkg-a/src/a.ts"));
+    assert!(snap1.has_cached_disk_file("/shared/common.ts"));
+
+    let snap2 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                close_projects: Some(new_set_from_items([
+                    tsrs_core::tspath::Path::from("/pkg-a/tsconfig.json"),
+                ])),
+                open_projects: Some(new_set_from_items(["/pkg-b/tsconfig.json".to_string()])),
+                ..Default::default()
+            })),
+        )
+        .expect("switching from pkg-a to pkg-b should succeed");
+    assert!(snap2.has_cached_disk_file("/pkg-b/src/b.ts"));
+    assert!(snap2.has_cached_disk_file("/shared/common.ts"));
+    assert!(
+        !snap2.has_cached_disk_file("/pkg-a/src/a.ts"),
+        "closing pkg-a should evict cached disk files only referenced by pkg-a"
+    );
+
+    snap1.deref();
+    snap2.deref();
+    session.close();
+}
