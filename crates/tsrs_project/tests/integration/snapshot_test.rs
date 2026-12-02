@@ -243,3 +243,136 @@ export * from './sub2';
         "all parse-cache entries (including transitive sub-files of deduplicated packages) must be released when snapshots are disposed"
     );
 }
+
+#[test]
+fn config_file_regions_are_freed_after_close_and_snapshot_release() {
+    let files: &[(&str, &str)] = &[
+        (
+            "/node_modules/@acme/tsconfig/package.json",
+            r#"{ "name": "@acme/tsconfig", "version": "1.0.0" }"#,
+        ),
+        (
+            "/node_modules/@acme/tsconfig/base.json",
+            r#"{ "compilerOptions": { "noLib": true, "strict": true } }"#,
+        ),
+        (
+            "/lib/tsconfig.json",
+            r#"{ "extends": "@acme/tsconfig/base.json", "compilerOptions": { "composite": true } }"#,
+        ),
+        ("/lib/index.ts", "export const libVal: number = 42;\n"),
+        (
+            "/app/tsconfig.json",
+            r#"{ "extends": "@acme/tsconfig/base.json", "references": [{ "path": "../lib" }] }"#,
+        ),
+        ("/app/index.ts", "import { libVal } from '../lib';\nexport const appVal = libVal + 1;\n"),
+    ];
+    let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::new(vfstest::from_map(
+        files.iter().map(|(k, v)| (k.to_string(), vfstest::MapFile::from(v.to_string()))),
+        false,
+    ))));
+    let session = new_session(&SessionInit {
+        background_ctx: Context::background(),
+        options: Arc::new(SessionOptions {
+            current_directory: "/".to_string(),
+            default_library_path: bundled::lib_path(),
+            typings_location: "/home/src/Library/Caches/typescript".to_string(),
+            position_encoding: lsproto::PositionEncodingKind::UTF8,
+            watch_enabled: false,
+            logging_enabled: false,
+            ..Default::default()
+        }),
+        fs,
+        pnp_api: None,
+        client: None,
+        logger: None,
+        npm_executor: None,
+        spawner: None,
+        content_mapper_logger: None,
+        parse_cache: None,
+        content_mapped_parse_cache: None,
+    });
+
+    let snap1 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                open_projects: Some(new_set_from_items(["/app/tsconfig.json".to_string()])),
+                ..Default::default()
+            })),
+        )
+        .expect("opening /app/tsconfig.json should succeed");
+
+    let program = snap1
+        .project_collection
+        .projects()
+        .into_iter()
+        .find_map(|p| p.get_program())
+        .expect("project should have a program");
+    let root_config_addr = program.command_line().addr();
+    let ref_config_addr = program
+        .get_resolved_project_references()
+        .into_iter()
+        .flatten()
+        .next()
+        .expect("expected resolved project reference /lib/tsconfig.json")
+        .addr();
+
+    let root_freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ref_freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let root_region = tsrs_core::arena::Region::containing(root_config_addr)
+            .expect("root ParsedCommandLine should live in a ConfigFileEntry Region, not ThreadArena");
+        let flag = Arc::clone(&root_freed);
+        root_region.on_free(Box::new(move || {
+            // Synchronizes with the assertion load after snap1/snap2/session drop.
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        let ref_region = tsrs_core::arena::Region::containing(ref_config_addr)
+            .expect("referenced ParsedCommandLine should live in a ConfigFileEntry Region, not ThreadArena");
+        let flag = Arc::clone(&ref_freed);
+        ref_region.on_free(Box::new(move || {
+            // Synchronizes with the assertion load after snap1/snap2/session drop.
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }));
+    }
+
+    // Closing /app/tsconfig.json evicts its configs from snap2's registry, while snap1's
+    // ProgramOwner keeps their regions alive as long as snap1 is retained.
+    let snap2 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                close_projects: Some(new_set_from_items([tsrs_core::tspath::Path::from(
+                    "/app/tsconfig.json",
+                )])),
+                ..Default::default()
+            })),
+        )
+        .expect("closing /app/tsconfig.json should succeed");
+    assert!(snap2.config_file_registry.get_config(&tsrs_core::tspath::Path::from("/app/tsconfig.json")).is_none());
+    assert!(snap2.config_file_registry.get_config(&tsrs_core::tspath::Path::from("/lib/tsconfig.json")).is_none());
+    assert_eq!(
+        program.command_line().file_names().len(),
+        1,
+        "snap1's Program must still read its config safely after snap2 evicted the registry entry"
+    );
+    assert!(!root_freed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!ref_freed.load(std::sync::atomic::Ordering::Acquire));
+
+    snap1.deref();
+    drop(snap1);
+    snap2.deref();
+    drop(snap2);
+    session.close();
+
+    assert!(
+        root_freed.load(std::sync::atomic::Ordering::Acquire),
+        "root config Region must be freed once all snapshots referencing it are released"
+    );
+    assert!(
+        ref_freed.load(std::sync::atomic::Ordering::Acquire),
+        "referenced config Region must be freed once all snapshots referencing it are released"
+    );
+}

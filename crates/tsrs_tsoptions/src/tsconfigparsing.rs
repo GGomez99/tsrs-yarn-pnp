@@ -868,15 +868,21 @@ fn get_extends_config_path(
         }
         return (extended_config_path, errors);
     }
-    // If the path isn't a rooted or relative path, resolve like a module
+    // If the path isn't a rooted or relative path, resolve like a module.
+    // Run inside a short-lived region so the temporary resolver's caches drop immediately.
     let resolver_host = ResolverHost { host };
-    let resolved = tsrs_module::resolve_config(
-        &extended_config,
-        &tspath::combine_paths(base_path, &["tsconfig.json"]),
-        &resolver_host,
-    );
-    if resolved.is_resolved() {
-        return (resolved.resolved_file_name.to_string(), errors);
+    let resolved_file_name = {
+        let region = tsrs_core::arena::Region::new(16 << 10);
+        let _scope = region.enter();
+        let resolved = tsrs_module::resolve_config(
+            &extended_config,
+            &tspath::combine_paths(base_path, &["tsconfig.json"]),
+            &resolver_host,
+        );
+        resolved.is_resolved().then(|| resolved.resolved_file_name.to_string())
+    };
+    if let Some(resolved_file_name) = resolved_file_name {
+        return (resolved_file_name, errors);
     }
     if extended_config.is_empty() {
         errors.push(create_diagnostic_for_node_in_source_file_or_compiler_diagnostic(

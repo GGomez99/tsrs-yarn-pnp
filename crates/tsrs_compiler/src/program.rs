@@ -392,6 +392,24 @@ impl Program {
         self.project_reference_file_mapper.get_resolved_project_references()
     }
 
+    /// Arena addresses of this program's config and every resolved project-reference config
+    /// (direct and transitive) held by its mapper, used to retain their memory regions.
+    pub fn all_resolved_project_reference_addrs(&self) -> Vec<usize> {
+        let mut addrs = Vec::with_capacity(
+            self.project_reference_file_mapper.config_to_project_reference.len() + 2,
+        );
+        addrs.push(self.opts.config.addr());
+        if let Some(opts) = self.opts.config.compiler_options() {
+            addrs.push(opts.addr());
+        }
+        for resolved in
+            self.project_reference_file_mapper.config_to_project_reference.values().flatten()
+        {
+            addrs.push(resolved.addr());
+        }
+        addrs
+    }
+
     // program.go:239
     pub fn range_resolved_project_reference(
         &self,
