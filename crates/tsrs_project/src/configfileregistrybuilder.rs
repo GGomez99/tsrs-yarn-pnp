@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_core::arena::Region;
 use tsrs_core::collections::Set;
 use tsrs_core::tspath::{self, ComparePathsOptions, Path};
 use tsrs_core::{CompilerOptions, P, Tristate};
@@ -193,6 +194,8 @@ impl ConfigFileRegistryBuilder {
         match entry.pending_reload {
             PendingReload::FileNames => {
                 logger.log(&format!("Reloading file names for config: {file_name}"));
+                // Keep the reloaded command line in the same region as the existing config_file / options it shares.
+                let _scope = entry.region.as_ref().map(Region::enter);
                 entry.command_line = Some(P::new(
                     entry.command_line.unwrap().reload_file_names_of_parsed_command_line(&*self.fs),
                 ));
@@ -209,15 +212,32 @@ impl ConfigFileRegistryBuilder {
                 } else {
                     None
                 };
-                let (command_line, _) = tsoptions::get_parsed_command_line_of_config_file_path(
-                    file_name,
-                    path.clone(),
-                    existing_options.as_ref(),
-                    None, /*optionsRaw*/
-                    self,
-                    Some(self as &dyn ExtendedConfigCacheTrait),
-                );
-                entry.command_line = command_line.map(P::new);
+                let region = Region::new(16 << 10);
+                let command_line = {
+                    let _scope = region.enter();
+                    let (command_line, _) = tsoptions::get_parsed_command_line_of_config_file_path(
+                        file_name,
+                        path.clone(),
+                        existing_options.as_ref(),
+                        None, /*optionsRaw*/
+                        self,
+                        Some(self as &dyn ExtendedConfigCacheTrait),
+                    );
+                    command_line.map(P::new)
+                };
+                if let Some(cl) = command_line {
+                    if let Some(config_file) = cl.config_file {
+                        let text_index = config_file.source_file.text_index.get();
+                        region.on_free(Box::new(move || {
+                            tsrs_ast::unregister_source_text(text_index);
+                        }));
+                    }
+                    region.trim();
+                    entry.region = Some(region);
+                } else {
+                    entry.region = None;
+                }
+                entry.command_line = command_line;
                 self.update_extending_configs(path, entry.command_line, old_command_line);
                 self.update_root_files_watch(file_name, entry);
                 logger.log("Finished loading config file");

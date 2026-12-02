@@ -38,6 +38,10 @@ pub type ExtendedConfigCache =
 pub(crate) fn new_extended_config_cache() -> ExtendedConfigCache {
     new_owner_cache(
         |path: &Path, args: &ExtendedConfigParseArgs<'_>| {
+            // Extended configs are shared across snapshots via SnapshotHost's ExtendedConfigCache and
+            // their diagnostic pointers are copied into extending ParsedCommandLines: keep them out
+            // of any individual ConfigFileEntry's region.
+            let _arena = tsrs_core::arena::enter_thread_arena();
             let extended_config_cache_entry = tsoptions::parse_extended_config(
                 &args.file_name,
                 path.clone(),

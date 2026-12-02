@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_core::P;
+use tsrs_core::arena::Region;
 use tsrs_core::collections::Set;
 use tsrs_core::tspath::{self, Path};
 use tsrs_tsoptions::ParsedCommandLine;
@@ -138,6 +139,9 @@ pub struct ConfigFileEntry {
     pub(crate) file_name: String,
     pub(crate) pending_reload: PendingReload,
     pub(crate) command_line: Option<P<ParsedCommandLine>>,
+    // Memory region owning `command_line` and its parsed TsConfigSourceFile / CompilerOptions /
+    // lazy output maps. Freed once neither the registry nor any live Project/Program references it.
+    pub(crate) region: Option<Region>,
     // retainingProjects is the set of projects that have called acquireConfig
     // without releasing it. A config file entry may be acquired by a project
     // either because it is the config for that project or because it is the
@@ -170,6 +174,7 @@ pub(crate) fn new_config_file_entry(
         file_name: file_name.to_string(),
         pending_reload: PendingReload::Full,
         command_line: None,
+        region: None,
         retaining_projects: None,
         retaining_open_files: None,
         retaining_configs: None,
@@ -193,6 +198,7 @@ pub(crate) fn new_extended_config_file_entry(
         file_name: file_name.to_string(),
         pending_reload: PendingReload::Full,
         command_line: None,
+        region: None,
         retaining_projects: None,
         retaining_open_files: None,
         retaining_configs: Some(retaining_configs),
@@ -207,6 +213,7 @@ impl Cloneable for ConfigFileEntry {
             file_name: self.file_name.clone(),
             pending_reload: self.pending_reload,
             command_line: self.command_line,
+            region: self.region.clone(),
             // !!! eagerly cloning these maps makes everything more convenient,
             // but it could be avoided if needed.
             retaining_projects: self.retaining_projects.clone(),
