@@ -1,4 +1,89 @@
-use tsrs_compiler::checkerpool::default_checkers_for_parallelism;
+use std::process::Command;
+use std::sync::Arc;
+
+use tsrs_compiler::checkerpool::{CheckerPoolImpl, default_checkers_for_parallelism};
+use tsrs_compiler::{ProgramOptions, checker_count_upper_bound, new_compiler_host, new_program, worker_pool};
+use tsrs_core::{CompilerOptions, P, Tristate};
+use tsrs_tsoptions::{self as tsoptions, ParseConfigHost};
+use tsrs_vfs::{FS, vfstest};
+
+const CHILD_ENV: &str = "TSRS_ISOLATED_CHECKERPOOL_TEST";
+
+fn in_child_with_env(test: &str, envs: &[(&str, &str)]) -> bool {
+    if std::env::var_os(CHILD_ENV).is_some_and(|name| name == test) {
+        return true;
+    }
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, test)
+        .env_remove("TSRS_FAST")
+        .env_remove("TSRS_CHECKERS")
+        .env_remove("TSRS_WORKERS")
+        .env_remove("RAYON_NUM_THREADS");
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("1 passed;"), "the child must run the isolated case:\n{stdout}");
+    false
+}
+
+struct ParseConfigHostImpl {
+    fs: Arc<dyn FS>,
+}
+
+impl ParseConfigHost for ParseConfigHostImpl {
+    fn fs(&self) -> &dyn FS {
+        &*self.fs
+    }
+    fn get_current_directory(&self) -> &'static str {
+        "/"
+    }
+}
+
+fn program_with_files(count: usize, explicit_checkers: Option<i64>, single_threaded: bool) -> &'static tsrs_compiler::Program {
+    let mut files: Vec<(String, vfstest::MapFile)> = Vec::with_capacity(count + 1);
+    let mut file_names = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = format!("f{i}.ts");
+        files.push((format!("/src/{name}"), vfstest::MapFile::from(format!("export const v{i}: number = {i};"))));
+        file_names.push(format!("\"{name}\""));
+    }
+    files.push((
+        "/src/tsconfig.json".to_string(),
+        vfstest::MapFile::from(format!(
+            r#"{{"compilerOptions":{{"noLib":true}},"files":[{}]}}"#,
+            file_names.join(",")
+        )),
+    ));
+    let fs: Arc<dyn FS> = Arc::new(vfstest::from_map(files, true));
+    let config_host: &'static ParseConfigHostImpl =
+        Box::leak(Box::new(ParseConfigHostImpl { fs: Arc::clone(&fs) }));
+    let extend = CompilerOptions {
+        checkers: explicit_checkers,
+        single_threaded: if single_threaded { Tristate::True } else { Tristate::Unknown },
+        ..Default::default()
+    };
+    let (config, diagnostics) = tsoptions::get_parsed_command_line_of_config_file(
+        "/src/tsconfig.json",
+        Some(&extend),
+        None,
+        config_host,
+        None,
+    );
+    assert_eq!(diagnostics, [] as [tsrs_core::P<tsrs_ast::Diagnostic>; 0]);
+    let config = config.unwrap();
+    let mut opts = ProgramOptions::new(
+        P::new(config),
+        new_compiler_host("/", fs, "", None, None, None),
+    );
+    if single_threaded {
+        opts.single_threaded = Tristate::True;
+    }
+    new_program(opts)
+}
 
 /// The default is every core up to 16, half the cores above that, never below Go's 4 or above 32: a 17-33 core
 /// machine keeps 16 (half its cores rounds below the small-machine count), 34 cores get 17, 64 or more get 32.
@@ -24,4 +109,77 @@ fn every_core_up_to_sixteen_then_half_the_cores() {
     for (cores, checkers) in table {
         assert_eq!(default_checkers_for_parallelism(cores), checkers, "{cores} cores");
     }
+}
+
+#[test]
+fn tsrs_checkers_overrides_default_and_fast_mode() {
+    if !in_child_with_env(
+        "checkerpool_default_checker_tests::tsrs_checkers_overrides_default_and_fast_mode",
+        &[("TSRS_FAST", "1"), ("TSRS_CHECKERS", "2")],
+    ) {
+        return;
+    }
+    assert_eq!(checker_count_upper_bound(&CompilerOptions::default(), false), 2);
+    let program = program_with_files(10, None, false);
+    assert_eq!(CheckerPoolImpl::new(program, None).checker_count(), 2);
+
+    let explicit_opts = CompilerOptions { checkers: Some(5), ..Default::default() };
+    assert_eq!(checker_count_upper_bound(&explicit_opts, false), 5);
+    let explicit_program = program_with_files(10, Some(5), false);
+    assert_eq!(CheckerPoolImpl::new(explicit_program, None).checker_count(), 5);
+
+    assert_eq!(checker_count_upper_bound(&CompilerOptions::default(), true), 1);
+    let single_program = program_with_files(10, None, true);
+    assert_eq!(CheckerPoolImpl::new(single_program, None).checker_count(), 1);
+}
+
+#[test]
+fn tsrs_checkers_one_is_not_raised_to_go_default() {
+    if !in_child_with_env(
+        "checkerpool_default_checker_tests::tsrs_checkers_one_is_not_raised_to_go_default",
+        &[("TSRS_FAST", "1"), ("TSRS_CHECKERS", "1")],
+    ) {
+        return;
+    }
+    assert_eq!(checker_count_upper_bound(&CompilerOptions::default(), false), 1);
+    let program = program_with_files(10, None, false);
+    assert_eq!(CheckerPoolImpl::new(program, None).checker_count(), 1);
+}
+
+#[test]
+fn tsrs_workers_caps_worker_pool_and_fast_default_checkers() {
+    if !in_child_with_env(
+        "checkerpool_default_checker_tests::tsrs_workers_caps_worker_pool_and_fast_default_checkers",
+        &[("TSRS_FAST", "1"), ("TSRS_WORKERS", "4"), ("RAYON_NUM_THREADS", "12")],
+    ) {
+        return;
+    }
+    assert_eq!(worker_pool().current_num_threads(), 4);
+    assert_eq!(checker_count_upper_bound(&CompilerOptions::default(), false), 4);
+}
+
+#[test]
+fn rayon_num_threads_used_when_tsrs_workers_invalid() {
+    if !in_child_with_env(
+        "checkerpool_default_checker_tests::rayon_num_threads_used_when_tsrs_workers_invalid",
+        &[("TSRS_FAST", "1"), ("TSRS_WORKERS", "0"), ("RAYON_NUM_THREADS", "6")],
+    ) {
+        return;
+    }
+    assert_eq!(worker_pool().current_num_threads(), 6);
+    assert_eq!(checker_count_upper_bound(&CompilerOptions::default(), false), 6);
+}
+
+#[test]
+fn tsrs_checkers_overrides_tsrs_workers_under_fast_mode() {
+    if !in_child_with_env(
+        "checkerpool_default_checker_tests::tsrs_checkers_overrides_tsrs_workers_under_fast_mode",
+        &[("TSRS_FAST", "1"), ("TSRS_WORKERS", "6"), ("TSRS_CHECKERS", "3")],
+    ) {
+        return;
+    }
+    assert_eq!(worker_pool().current_num_threads(), 6);
+    assert_eq!(checker_count_upper_bound(&CompilerOptions::default(), false), 3);
+    let program = program_with_files(10, None, false);
+    assert_eq!(CheckerPoolImpl::new(program, None).checker_count(), 3);
 }

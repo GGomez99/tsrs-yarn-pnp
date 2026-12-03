@@ -846,6 +846,10 @@ impl CheckerPoolImpl {
         }
     }
 
+    pub fn checker_count(&self) -> usize {
+        self.checker_count
+    }
+
     // checkerpool.go:331
     // GetChecker implements CheckerPool. When file is non-nil, returns the checker
     // associated with that file; otherwise returns the first checker.
@@ -2128,7 +2132,17 @@ pub fn use_go_default_checker_count() {
 // change diagnostics with the count (notes/open-history-dependence.md). The --extendedDiagnostics Types / Symbols /
 // Instantiations counters also depend on the count (each checker counts what it creates), and therefore on the
 // machine unless --checkers is given.
+fn env_checker_count() -> Option<i64> {
+    std::env::var("TSRS_CHECKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&n| n > 0)
+}
+
 fn default_checker_count(program: &Program) -> i64 {
+    if let Some(checkers) = env_checker_count() {
+        return checkers;
+    }
     let by_machine = default_checker_count_by_machine();
     if by_machine <= GO_DEFAULT_CHECKERS {
         return GO_DEFAULT_CHECKERS;
@@ -2147,14 +2161,18 @@ fn default_checker_count(program: &Program) -> i64 {
 
 // `default_checker_count` before the program's files are known: what the machine allows (the file count only lowers it).
 fn default_checker_count_by_machine() -> i64 {
-    if !tsrs_core::fast::enabled()
-        || GO_DEFAULT_CHECKER_COUNT.load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if let Some(checkers) = env_checker_count() {
+        return checkers;
+    }
+    // Relaxed: set once at build startup before programs are constructed.
+    let use_go_default = GO_DEFAULT_CHECKER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    if !tsrs_core::fast::enabled() || use_go_default {
         return GO_DEFAULT_CHECKERS;
     }
-    default_checkers_for_parallelism(
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as i64,
-    )
+    let parallelism = crate::program::env_worker_threads().unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    }) as i64;
+    default_checkers_for_parallelism(parallelism)
 }
 
 // The machine rule of `default_checker_count_by_machine` for a core count. Benchmark comparisons at default settings

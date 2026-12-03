@@ -504,9 +504,18 @@ impl Program {
 // worker threads get large stacks. The pool has at most PARSE_THREAD_CAP threads: with the heap on 4 KiB pages
 // (mimalloc `no_thp`, notes/mem-no-thp.md) the parallel parse is bound by page-fault contention, not threads (vscode
 // on 64 vCPUs: 0.124 s at 32 threads, 0.131 s at 64), and every allocating thread keeps its own partly filled
-// allocator pages and arena chunk tail (64 -> 32 threads: -0.09 GiB peak). RAYON_NUM_THREADS still sets the count
-// exactly, as before (single-threaded runs with `node bench/bench.mjs count` use 1).
+// allocator pages and arena chunk tail (64 -> 32 threads: -0.09 GiB peak). TSRS_WORKERS (then RAYON_NUM_THREADS)
+// sets the count directly (single-threaded runs with `node bench/bench.mjs count` use 1).
 const PARSE_THREAD_CAP: usize = 32;
+
+fn parse_positive_env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)
+}
+
+pub fn env_worker_threads() -> Option<usize> {
+    parse_positive_env_usize("TSRS_WORKERS")
+        .or_else(|| parse_positive_env_usize("RAYON_NUM_THREADS"))
+}
 
 /// Runs worker jobs on the calling thread for threadless targets.
 ///
@@ -524,15 +533,11 @@ pub fn worker_pool() -> &'static rayon::ThreadPool {
                 .build()
                 .unwrap();
         }
-        let threads = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZero::get)
-                    .min(PARSE_THREAD_CAP)
-            });
+        let threads = env_worker_threads().unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZero::get)
+                .min(PARSE_THREAD_CAP)
+        });
         rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(256 << 20).build().unwrap()
     })
 }
