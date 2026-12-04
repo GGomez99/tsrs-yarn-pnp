@@ -406,15 +406,37 @@ impl Checker {
             }
 
             if error_node.is_some() && !resolved_module.is_custom_resolution {
-                let rewrites = self
-                    .program
-                    .as_module_specifier_generation_host()
-                    .content_mapper_extension_rewrites();
+                let host = self.program.as_module_specifier_generation_host();
+                let all_rewrites = host.content_mapper_extension_rewrites();
                 let case_sensitive = self.program.use_case_sensitive_file_names();
-                let (_, mapped_specifier) =
-                    tspath::rewrite_extension(module_reference, &rewrites, case_sensitive);
+                let rewrites = tsrs_tsoptions::filematcher::rewrites_for_import(
+                    &all_rewrites,
+                    importing_source_file.file_name(),
+                    module_reference,
+                    Some(&|file_name: &str| host.content_mapper_extension_for_file_name(file_name)),
+                    case_sensitive,
+                );
+                // tsrs: without rewrites both lists are empty and nothing is mapped, so the lookups are skipped.
+                let mapped_specifier = !rewrites.is_empty()
+                    && tspath::rewrite_extension(module_reference, rewrites, case_sensitive).1;
+                let resolved_rewrites = if all_rewrites.is_empty() {
+                    &[]
+                } else {
+                    tsrs_tsoptions::filematcher::filter_extension_rewrites(
+                        &all_rewrites,
+                        &host.content_mapper_extension_for_file_name(source_file.file_name()),
+                        case_sensitive,
+                    )
+                };
+                let mapped_source = !source_file.content_mapper().is_empty()
+                    && tspath::rewrite_extension(
+                        source_file.file_name(),
+                        resolved_rewrites,
+                        case_sensitive,
+                    )
+                    .1;
                 let check_declaration_rewrite = self.compiler_options.get_emit_declarations()
-                    && mapped_specifier
+                    && (mapped_specifier || mapped_source)
                     && tspath::path_is_relative(module_reference)
                     && !importing_source_file.is_declaration_file();
                 if resolved_module.resolved_using_ts_extension
@@ -464,22 +486,74 @@ impl Checker {
                 {
                     let should_rewrite = tspath::should_rewrite_extension(
                         module_reference,
-                        &rewrites,
+                        rewrites,
                         case_sensitive,
                     );
-                    let mapped_source = !source_file.content_mapper().is_empty()
-                        && tspath::rewrite_extension(
-                            source_file.file_name(),
-                            &rewrites,
-                            case_sensitive,
-                        )
-                        .1;
                     let resolved_using_rewritable_extension = resolved_module
                         .resolved_using_ts_extension
                         || (resolved_module.resolved_using_extra_extensions
                             && !source_file.content_mapper().is_empty()
                             && mapped_source);
-                    if !resolved_using_rewritable_extension && should_rewrite {
+                    // tsrs: Go rewrites both specifiers before this check; only the content-mapped case reads them.
+                    if tspath::path_is_relative(module_reference)
+                        && !source_file.content_mapper().is_empty()
+                        && {
+                            let (predicted_specifier, _) = tspath::rewrite_extension(
+                                module_reference,
+                                rewrites,
+                                case_sensitive,
+                            );
+                            let (resolved_specifier, resolved_specifier_rewritten) =
+                                tspath::rewrite_extension(
+                                    module_reference,
+                                    resolved_rewrites,
+                                    case_sensitive,
+                                );
+                            tspath::get_canonical_file_name(&predicted_specifier, case_sensitive)
+                                != tspath::get_canonical_file_name(
+                                    &resolved_specifier,
+                                    case_sensitive,
+                                )
+                                || mapped_source
+                                    && !resolved_specifier_rewritten
+                                    && resolved_module.resolved_using_extra_extensions
+                        }
+                    {
+                        let has_root_dirs = self
+                            .compiler_options
+                            .root_dirs
+                            .as_ref()
+                            .is_some_and(|dirs| !dirs.is_empty());
+                        let has_module_suffixes = self
+                            .compiler_options
+                            .module_suffixes
+                            .as_ref()
+                            .is_some_and(|suffixes| !suffixes.is_empty());
+                        if (has_root_dirs || has_module_suffixes)
+                            && mapped_specifier != mapped_source
+                        {
+                            let message = if has_root_dirs && has_module_suffixes {
+                                if mapped_specifier {
+                                    &diagnostics::THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_NOT_AFTER_RESOLUTION_WITH_ROOT_DIRS_AND_MODULE_SUFFIXES
+                                } else {
+                                    &diagnostics::THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_AFTER_RESOLUTION_WITH_ROOT_DIRS_AND_MODULE_SUFFIXES
+                                }
+                            } else if has_root_dirs {
+                                if mapped_specifier {
+                                    &diagnostics::THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_NOT_AFTER_RESOLUTION_WITH_ROOT_DIRS
+                                } else {
+                                    &diagnostics::THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_AFTER_RESOLUTION_WITH_ROOT_DIRS
+                                }
+                            } else if mapped_specifier {
+                                &diagnostics::THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_NOT_AFTER_RESOLUTION_WITH_MODULE_SUFFIXES
+                            } else {
+                                &diagnostics::THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DOES_AFTER_RESOLUTION_WITH_MODULE_SUFFIXES
+                            };
+                            self.error(error_node, message, &[]);
+                        } else {
+                            self.error(error_node, &diagnostics::THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_THE_CONTENT_MAPPER_S_OUTPUT_EXTENSIONS_MAPPING_DEPENDS_ON_MODULE_RESOLUTION, &[]);
+                        }
+                    } else if !resolved_using_rewritable_extension && should_rewrite {
                         // checker.go:15601: the absolute name when the relative path would start with a root.
                         let relative_to_source_file = tspath::relative_path_from_file_to_path(
                             &tspath::get_normalized_absolute_path(
@@ -502,7 +576,7 @@ impl Checker {
                         let ext = if mapped_source {
                             tspath::get_extension_rewrite(
                                 source_file.file_name(),
-                                &rewrites,
+                                resolved_rewrites,
                                 case_sensitive,
                             )
                             .expect("mapped source must have an extension rewrite")
@@ -635,13 +709,15 @@ impl Checker {
                     import_attributes_type,
                 );
             }
-            let pattern_ambient_module = self.try_resolve_pattern_ambient_module(
-                None, /*resolvedSymbol*/
-                module_reference,
-                import_attributes_type,
-            );
-            if pattern_ambient_module.is_some() {
-                return pattern_ambient_module;
+            if !self.is_empty_object_type(import_attributes_type) {
+                let pattern_ambient_module = self.try_resolve_pattern_ambient_module(
+                    None, /*resolvedSymbol*/
+                    module_reference,
+                    import_attributes_type,
+                );
+                if pattern_ambient_module.is_some() {
+                    return pattern_ambient_module;
+                }
             }
             if let Some(error_node) = error_node
                 && module_not_found_error.is_some()
@@ -1080,9 +1156,13 @@ impl Checker {
         module_symbol: P<Symbol>,
         node: P<Node>,
         module_specifier: P<Node>,
+        dont_recursively_resolve: bool,
     ) -> P<Symbol> {
         let mut symbol =
             self.resolve_external_module_symbol(module_symbol, true /*dontResolveAlias*/);
+        if dont_recursively_resolve {
+            return symbol;
+        }
         if ast::is_non_local_alias(
             symbol,
             SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace,
@@ -1376,9 +1456,10 @@ impl Checker {
         links.target.set(Some(symbol));
         links.originating_import.set(Some(reference_parent));
         let resolved_module_type = self.resolve_structured_type_members(module_type);
+        let members = self.get_members(module_type);
         let t = self.new_anonymous_type(
             Some(result),
-            resolved_module_type.members(),
+            members,
             &[],
             &[],
             resolved_module_type.index_infos(),
@@ -1391,6 +1472,7 @@ impl Checker {
     pub(crate) fn get_target_of_alias_declaration(
         &mut self,
         node: Option<P<Node>>,
+        dont_recursively_resolve: bool,
     ) -> Option<P<Symbol>> {
         let node = node?;
         match node.kind() {
@@ -1398,8 +1480,12 @@ impl Checker {
                 self.get_target_of_import_equals_declaration(node)
             }
             Kind::ImportClause => self.get_target_of_import_clause(node),
-            Kind::NamespaceImport => self.get_target_of_namespace_import(node),
-            Kind::NamespaceExport => self.get_target_of_namespace_export(node),
+            Kind::NamespaceImport => {
+                self.get_target_of_namespace_import(node, dont_recursively_resolve)
+            }
+            Kind::NamespaceExport => {
+                self.get_target_of_namespace_export(node, dont_recursively_resolve)
+            }
             Kind::ImportSpecifier | Kind::BindingElement => {
                 self.get_target_of_import_specifier(node)
             }
@@ -2026,47 +2112,186 @@ impl Checker {
     fn get_exports_of_module_worker(
         &mut self,
         module_symbol: Option<P<Symbol>>,
-    ) -> (P<SymbolTable>, FxHashMap<String, P<Node>>) {
-        struct VisitState {
-            visited_symbols: Vec<P<Symbol>>,
-            non_type_only_names: collections::Set<String>,
-            type_only_export_star_map: Option<FxHashMap<String, P<Node>>>,
+    ) -> (P<SymbolTable>, FxHashMap<&'static str, P<Node>>) {
+        enum VisitTable {
+            FileExports(P<SymbolTable>),
+            Cached(P<SymbolTable>),
+            Owned(SymbolTable),
         }
+
+        impl VisitTable {
+            fn as_table(&self) -> &SymbolTable {
+                match self {
+                    Self::FileExports(p) | Self::Cached(p) => p.get(),
+                    Self::Owned(t) => t,
+                }
+            }
+        }
+
+        struct VisitedSymbols {
+            list: Vec<P<Symbol>>,
+            index: Option<FxHashMap<P<Symbol>, usize>>,
+        }
+
+        impl VisitedSymbols {
+            fn new() -> Self {
+                Self { list: Vec::new(), index: None }
+            }
+
+            fn len(&self) -> usize {
+                self.list.len()
+            }
+
+            fn position(&self, symbol: P<Symbol>) -> Option<usize> {
+                match &self.index {
+                    Some(index) => index.get(&symbol).copied(),
+                    None => self.list.iter().position(|&s| s == symbol),
+                }
+            }
+
+            fn contains(&self, symbol: P<Symbol>) -> bool {
+                self.position(symbol).is_some()
+            }
+
+            fn push(&mut self, symbol: P<Symbol>) {
+                let pos = self.list.len();
+                self.list.push(symbol);
+                if let Some(index) = &mut self.index {
+                    index.insert(symbol, pos);
+                } else if self.list.len() > 16 {
+                    let mut map =
+                        FxHashMap::with_capacity_and_hasher(32, rustc_hash::FxBuildHasher);
+                    for (i, &sym) in self.list.iter().enumerate() {
+                        map.insert(sym, i);
+                    }
+                    self.index = Some(map);
+                }
+            }
+        }
+
+        struct VisitState {
+            visited: VisitedSymbols,
+            min_hit_pos: usize,
+            non_type_only_tables: Vec<P<SymbolTable>>,
+            non_type_only_cached: Vec<P<Symbol>>,
+            type_only_export_star_map: Option<FxHashMap<&'static str, P<Node>>>,
+        }
+
+        struct VisitOutcome {
+            table: VisitTable,
+            had_type_only: bool,
+            had_unresolved: bool,
+        }
+
         // The ES6 spec permits export * declarations in a module to circularly reference the module itself. For example,
         // module 'a' can 'export * from "b"' and 'b' can 'export * from "a"' without error.
-        // Only the outermost table escapes this traversal. Own temporary tables so their buffers are dropped
-        // after merging, instead of retaining them in the arena.
+        // Only the outermost table (and cached self-contained barrels) escapes this traversal; temporary tables stay
+        // owned so their buffers drop after merging instead of staying in the arena.
         fn visit(
             c: &mut Checker,
             st: &mut VisitState,
             symbol: Option<P<Symbol>>,
             export_star: Option<P<Node>>,
             is_type_only: bool,
-        ) -> Option<SymbolTable> {
+        ) -> Option<VisitOutcome> {
+            if c.export_star_cache_enabled
+                && !is_type_only
+                && let Some(symbol) = symbol
+                && let Some(entry) = c.export_star_cache.get(&symbol)
+                && entry.subtree.iter().all(|&m| !st.visited.contains(m))
+            {
+                for &m in &entry.subtree {
+                    st.visited.push(m);
+                }
+                st.non_type_only_cached.push(symbol);
+                return Some(VisitOutcome {
+                    table: VisitTable::Cached(entry.exports),
+                    had_type_only: false,
+                    had_unresolved: false,
+                });
+            }
             if !is_type_only && let Some(symbol) = symbol {
-                // Add non-type-only names before checking if we've visited this module,
+                // Record non-type-only exports before checking if we've visited this module,
                 // because we might have visited it via an 'export type *', and visiting
                 // again with 'export *' will override the type-onlyness of its exports.
                 if let Some(exports) = symbol.exports() {
-                    st.non_type_only_names
-                        .m
-                        .extend(exports.keys().into_iter().map(std::string::ToString::to_string));
+                    st.non_type_only_tables.push(exports);
                 }
             }
             let symbol = symbol?;
             let symbol_exports = symbol.exports()?;
-            if st.visited_symbols.contains(&symbol) {
+            if let Some(pos) = st.visited.position(symbol) {
+                st.min_hit_pos = st.min_hit_pos.min(pos);
                 return None;
             }
-            st.visited_symbols.push(symbol);
-            let symbols = symbol_exports.clone_value();
+            let start_len = st.visited.len();
+            st.visited.push(symbol);
             // All export * declarations are collected in an __export symbol by the binder
-            let export_stars = symbol_exports.lookup(INTERNAL_SYMBOL_NAME_EXPORT_STAR);
-            if let Some(export_stars) = export_stars {
-                let nested_symbols = SymbolTable::default();
-                let mut lookup_table: ExportCollisionTable = FxHashMap::default();
-                let declarations = export_stars.declarations();
+            let Some(export_stars) = symbol_exports.lookup(INTERNAL_SYMBOL_NAME_EXPORT_STAR) else {
+                if let Some(export_star) = export_star
+                    && export_star.is_type_only()
+                {
+                    let m = st.type_only_export_star_map.get_or_insert_with(FxHashMap::default);
+                    for i in 0..symbol_exports.len() {
+                        m.insert(symbol_exports.entry(i).0, export_star);
+                    }
+                }
+                return Some(VisitOutcome {
+                    table: VisitTable::FileExports(symbol_exports),
+                    had_type_only: false,
+                    had_unresolved: false,
+                });
+            };
+            let outer_min_hit = st.min_hit_pos;
+            st.min_hit_pos = usize::MAX;
+            let diag_before = c.diagnostic_adds;
+            let mut had_type_only = false;
+            let mut had_unresolved = false;
+            let declarations = export_stars.declarations();
+            let pure_export_star = symbol_exports.len() == 1;
+            let symbols = if declarations.len() == 1 {
+                let node = declarations[0];
+                let node_type_only = node.is_type_only();
+                had_type_only |= node_type_only;
+                let import_attributes_type =
+                    c.get_type_from_import_attributes(ast::get_import_attributes(node));
+                let resolved_module = c.resolve_external_module_name(
+                    node,
+                    node.module_specifier().unwrap(),
+                    false, /*ignoreErrors*/
+                    import_attributes_type,
+                );
+                if resolved_module.is_none() {
+                    had_unresolved = true;
+                }
+                let child =
+                    visit(c, st, resolved_module, Some(node), is_type_only || node_type_only);
+                let symbols = if pure_export_star {
+                    let cap = 1 + child.as_ref().map_or(0, |o| o.table.as_table().len());
+                    let t = SymbolTable::with_capacity_value(cap);
+                    t.set(INTERNAL_SYMBOL_NAME_EXPORT_STAR, export_stars);
+                    t
+                } else {
+                    symbol_exports.clone_value()
+                };
+                if let Some(child) = child {
+                    had_type_only |= child.had_type_only;
+                    had_unresolved |= child.had_unresolved;
+                    c.extend_export_symbols(&symbols, child.table.as_table(), None);
+                }
+                symbols
+            } else {
+                let nested_symbols = if pure_export_star {
+                    symbol_exports.clone_value()
+                } else {
+                    SymbolTable::default()
+                };
+                let mut first_sources: Vec<(usize, P<Node>)> =
+                    Vec::with_capacity(declarations.len());
+                let mut collisions: Vec<(&'static str, P<Node>, P<Node>)> = Vec::new();
                 for &node in declarations {
+                    let node_type_only = node.is_type_only();
+                    had_type_only |= node_type_only;
                     let import_attributes_type =
                         c.get_type_from_import_attributes(ast::get_import_attributes(node));
                     let resolved_module = c.resolve_external_module_name(
@@ -2075,52 +2300,84 @@ impl Checker {
                         false, /*ignoreErrors*/
                         import_attributes_type,
                     );
-                    let exported_symbols = visit(
-                        c,
-                        st,
-                        resolved_module,
-                        Some(node),
-                        is_type_only || node.is_type_only(),
-                    );
-                    c.extend_export_symbols(
-                        &nested_symbols,
-                        exported_symbols.as_ref(),
-                        Some(&mut lookup_table),
-                        Some(node),
-                    );
+                    if resolved_module.is_none() {
+                        had_unresolved = true;
+                    }
+                    let child =
+                        visit(c, st, resolved_module, Some(node), is_type_only || node_type_only);
+                    if let Some(child) = child {
+                        had_type_only |= child.had_type_only;
+                        had_unresolved |= child.had_unresolved;
+                        let start = nested_symbols.len();
+                        c.extend_export_symbols(
+                            &nested_symbols,
+                            child.table.as_table(),
+                            Some((&first_sources, node, &mut collisions)),
+                        );
+                        let end = nested_symbols.len();
+                        if end > start {
+                            first_sources.push((end, node));
+                        }
+                    }
                 }
-                #[expect(
-                    clippy::iter_over_hash_type,
-                    reason = "Go ranges over the map too; the loop only adds diagnostics (each names its own export), which the collection sorts on read"
-                )]
-                for (id, s) in &lookup_table {
+                for (id, first_node, duplicate_node) in collisions {
                     // It's not an error if the file with multiple `export *`s with duplicate names exports a member with that name itself
                     if id == INTERNAL_SYMBOL_NAME_EXPORT_EQUALS
-                        || s.exports_with_duplicate.is_empty()
-                        || symbols.lookup(id).is_some()
+                        || (!pure_export_star && symbol_exports.lookup(id).is_some())
                     {
                         continue;
                     }
-                    for &node in &s.exports_with_duplicate {
-                        c.add_diagnostic(create_diagnostic_for_node(Some(node), &diagnostics::MODULE_0_HAS_ALREADY_EXPORTED_A_MEMBER_NAMED_1_CONSIDER_EXPLICITLY_RE_EXPORTING_TO_RESOLVE_THE_AMBIGUITY, &[&s.specifier_text, id]));
-                    }
+                    let specifier_text =
+                        tsrs_scanner::get_text_of_node(first_node.module_specifier().unwrap());
+                    c.add_diagnostic(create_diagnostic_for_node(
+                        Some(duplicate_node),
+                        &diagnostics::MODULE_0_HAS_ALREADY_EXPORTED_A_MEMBER_NAMED_1_CONSIDER_EXPLICITLY_RE_EXPORTING_TO_RESOLVE_THE_AMBIGUITY,
+                        &[&specifier_text, &id],
+                    ));
                 }
-                c.extend_export_symbols(&symbols, Some(&nested_symbols), None, None);
-            }
+                if pure_export_star {
+                    nested_symbols
+                } else {
+                    let symbols = symbol_exports.clone_value();
+                    c.extend_export_symbols(&symbols, &nested_symbols, None);
+                    symbols
+                }
+            };
+            let subtree_min_hit = st.min_hit_pos;
+            st.min_hit_pos = outer_min_hit.min(subtree_min_hit);
             if let Some(export_star) = export_star
                 && export_star.is_type_only()
             {
                 let m = st.type_only_export_star_map.get_or_insert_with(FxHashMap::default);
-                m.extend(symbols.keys().into_iter().map(|name| (name.to_string(), export_star)));
+                for i in 0..symbols.len() {
+                    m.insert(symbols.entry(i).0, export_star);
+                }
             }
-            Some(symbols)
+            if c.export_star_cache_enabled
+                && !is_type_only
+                && !had_type_only
+                && !had_unresolved
+                && c.diagnostic_adds == diag_before
+                && subtree_min_hit >= start_len
+            {
+                let table = P::new(symbols);
+                let subtree: Box<[P<Symbol>]> = st.visited.list[start_len..].into();
+                c.export_star_cache
+                    .insert(symbol, ExportStarCacheEntry { exports: table, subtree });
+                return Some(VisitOutcome {
+                    table: VisitTable::Cached(table),
+                    had_type_only,
+                    had_unresolved,
+                });
+            }
+            Some(VisitOutcome { table: VisitTable::Owned(symbols), had_type_only, had_unresolved })
         }
 
         let mut st = VisitState {
-            visited_symbols: Vec::new(),
-            non_type_only_names: collections::new_set_with_size_hint(
-                module_symbol.and_then(|m| m.exports()).map_or(0, |e| e.len()),
-            ),
+            visited: VisitedSymbols::new(),
+            min_hit_pos: usize::MAX,
+            non_type_only_tables: Vec::new(),
+            non_type_only_cached: Vec::new(),
             type_only_export_star_map: None,
         };
         let mut original_module: Option<P<Symbol>> = None;
@@ -2137,12 +2394,26 @@ impl Checker {
         // A module defined by an 'export=' consists of one export that needs to be resolved
         let module_symbol = module_symbol
             .map(|m| self.resolve_external_module_symbol(m, false /*dontResolveAlias*/));
-        let exports = visit(self, &mut st, module_symbol, None, false).unwrap_or_default();
+        let exports_outcome = visit(self, &mut st, module_symbol, None, false);
+        let exports = match exports_outcome.map(|o| o.table) {
+            Some(VisitTable::Cached(p)) => {
+                if original_module.is_some_and(|m| m.exports().unwrap().len() > 1) {
+                    VisitTable::Owned(p.clone_value())
+                } else {
+                    VisitTable::Cached(p)
+                }
+            }
+            Some(VisitTable::FileExports(p)) => VisitTable::Owned(p.clone_value()),
+            Some(VisitTable::Owned(t)) => VisitTable::Owned(t),
+            None => VisitTable::Owned(SymbolTable::default()),
+        };
         // A CommonJS module defined by an 'export=' might also export typedefs, stored on the original module
         if let Some(original_module) = original_module {
             let original_exports = original_module.exports().unwrap();
             if original_exports.len() > 1 {
-                for symbol in original_exports.values() {
+                let table = exports.as_table();
+                for i in 0..original_exports.len() {
+                    let (_, symbol) = original_exports.entry(i);
                     if symbol.name() == INTERNAL_SYMBOL_NAME_EXPORT_EQUALS
                         || symbol.name() == INTERNAL_SYMBOL_NAME_EXPORT_STAR
                     {
@@ -2151,66 +2422,71 @@ impl Checker {
                     let flags = self.get_symbol_flags(symbol);
                     if flags.intersects(SymbolFlags::Type | SymbolFlags::Namespace)
                         && !flags.intersects(SymbolFlags::Value)
-                        && exports.lookup(symbol.name()).is_none()
+                        && table.lookup(symbol.name()).is_none()
                     {
-                        exports.set(symbol.name(), symbol);
+                        table.set(symbol.name(), symbol);
                     }
                 }
             }
         }
+        let exports = match exports {
+            VisitTable::Cached(p) => p,
+            VisitTable::Owned(t) => P::new(t),
+            VisitTable::FileExports(p) => p.clone_table(),
+        };
         let mut type_only_export_star_map = st.type_only_export_star_map.unwrap_or_default();
-        #[expect(clippy::iter_over_hash_type, reason = "only removes keys from another map")]
-        for name in st.non_type_only_names.keys() {
-            type_only_export_star_map.remove(name);
+        if !type_only_export_star_map.is_empty() {
+            for table in st.non_type_only_tables {
+                for i in 0..table.len() {
+                    type_only_export_star_map.remove(table.entry(i).0);
+                }
+            }
+            for cached_root in st.non_type_only_cached {
+                if let Some(entry) = self.export_star_cache.get(&cached_root) {
+                    for &sym in &entry.subtree {
+                        if let Some(table) = sym.exports() {
+                            for i in 0..table.len() {
+                                type_only_export_star_map.remove(table.entry(i).0);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        (P::new(exports), type_only_export_star_map)
+        (exports, type_only_export_star_map)
     }
 
     /**
-     * Extends one symbol table with another while collecting information on name collisions for error message generation into the `lookupTable` argument
-     * Not passing `lookupTable` and `exportNode` disables this collection, and just extends the tables
+     * Extends one symbol table with another while collecting name collisions for TS2308 diagnostics when
+     * `collision_tracking` is provided.
      */
     // checker.go:16558
     fn extend_export_symbols(
         &mut self,
         target: &SymbolTable,
-        source: Option<&SymbolTable>,
-        lookup_table: Option<&mut ExportCollisionTable>,
-        export_node: Option<P<Node>>,
+        source: &SymbolTable,
+        mut collision_tracking: Option<(
+            &[(usize, P<Node>)],
+            P<Node>,
+            &mut Vec<(&'static str, P<Node>, P<Node>)>,
+        )>,
     ) {
-        let Some(source) = source else { return };
-        let mut lookup_table = lookup_table;
-        for (id, source_symbol) in source.entries() {
-            if id == INTERNAL_SYMBOL_NAME_DEFAULT {
+        let len = source.len();
+        if len == 0 {
+            return;
+        }
+        target.reserve(len);
+        for i in 0..len {
+            let (id, source_symbol) = source.entry(i);
+            if id == INTERNAL_SYMBOL_NAME_DEFAULT || id == INTERNAL_SYMBOL_NAME_EXPORT_STAR {
                 continue;
             }
-            let target_symbol = target.lookup(id);
-            match target_symbol {
-                None => {
-                    target.set(id, source_symbol);
-                    if let (Some(lookup_table), Some(export_node)) =
-                        (lookup_table.as_deref_mut(), export_node)
-                    {
-                        lookup_table.insert(
-                            id.to_string(),
-                            ExportCollision {
-                                specifier_text: tsrs_scanner::get_text_of_node(
-                                    export_node.module_specifier().unwrap(),
-                                ),
-                                exports_with_duplicate: Vec::new(),
-                            },
-                        );
-                    }
-                }
-                Some(target_symbol) => {
-                    if let Some(lookup_table) = lookup_table.as_deref_mut()
-                        && let Some(export_node) = export_node
-                        && self.resolve_symbol(target_symbol) != self.resolve_symbol(source_symbol)
-                    {
-                        let s = lookup_table.get_mut(id).unwrap();
-                        s.exports_with_duplicate.push(export_node);
-                    }
-                }
+            if let Err((existing_idx, target_symbol)) = target.insert_if_absent(id, source_symbol)
+                && let Some((first_sources, export_node, collisions)) = collision_tracking.as_mut()
+                && self.resolve_symbol(target_symbol) != self.resolve_symbol(source_symbol)
+            {
+                let source_idx = first_sources.partition_point(|&(end, _)| end <= existing_idx);
+                collisions.push((id, first_sources[source_idx].1, *export_node));
             }
         }
     }
@@ -2247,7 +2523,8 @@ impl Checker {
                     self.symbol_to_string(symbol)
                 );
             };
-            let mut target = self.get_target_of_alias_declaration(Some(node));
+            let mut target = self
+                .get_target_of_alias_declaration(Some(node), false /*dontRecursivelyResolve*/);
             if ast::is_non_local_alias(
                 target,
                 SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace,
@@ -2540,18 +2817,37 @@ impl Checker {
     }
 
     // checker.go:16816
+    #[inline]
     pub fn get_type_of_symbol(&mut self, symbol: P<Symbol>) -> P<Type> {
         let check_flags = symbol.check_flags();
-        // The cached type of an instantiated symbol or a variable / parameter / property (the two branches below that
-        // return `resolved_type` when it is set), read here so that this hit returns without a frame.
-        let value_symbol = !check_flags.intersects(CheckFlags::DeferredType)
-            && (check_flags.intersects(CheckFlags::Instantiated)
-                || !check_flags.intersects(CheckFlags::Mapped | CheckFlags::ReverseMapped)
-                    && !symbol.flags().intersects(SymbolFlags::Accessor)
-                    && symbol.flags().intersects(SymbolFlags::Variable | SymbolFlags::Property));
-        if value_symbol && let Some(t) = self.resolved_type_of_value_symbol(symbol) {
+        // Every branch of the worker but the last returns `value_symbol_links.resolved_type` when it is set: read it
+        // here, inlined, so that this hit returns without a call.
+        let cached_kind = check_flags.intersects(
+            CheckFlags::DeferredType
+                | CheckFlags::Instantiated
+                | CheckFlags::Mapped
+                | CheckFlags::ReverseMapped,
+        ) || symbol.flags().intersects(
+            SymbolFlags::Accessor
+                | SymbolFlags::Variable
+                | SymbolFlags::Property
+                | SymbolFlags::Function
+                | SymbolFlags::Method
+                | SymbolFlags::Class
+                | SymbolFlags::Enum
+                | SymbolFlags::ValueModule
+                | SymbolFlags::EnumMember
+                | SymbolFlags::Alias,
+        );
+        if cached_kind && let Some(t) = self.resolved_type_of_value_symbol(symbol) {
             return t;
         }
+        self.get_type_of_symbol_worker(symbol)
+    }
+
+    #[inline(never)]
+    fn get_type_of_symbol_worker(&mut self, symbol: P<Symbol>) -> P<Type> {
+        let check_flags = symbol.check_flags();
         if check_flags.intersects(CheckFlags::DeferredType) {
             return self.get_type_of_symbol_with_deferred_type(symbol);
         }
@@ -2595,21 +2891,20 @@ impl Checker {
         self.remove_missing_type(t, symbol.flags().intersects(SymbolFlags::Optional))
     }
 
-    /// The cached answer of `get_type_of_instantiated_symbol` / `get_type_of_variable_or_parameter_or_property`, read
-    /// without creating links or assigning an id, so that `get_type_of_symbol` returns it without a frame (the
-    /// functions that compute it are out of line).
+    /// The cached answer of `get_type_of_symbol`'s per-kind functions, read without creating links or assigning an id,
+    /// so that `get_type_of_symbol` returns it without a frame (the functions that compute it are out of line).
     #[inline]
     fn resolved_type_of_value_symbol(&self, symbol: P<Symbol>) -> Option<P<Type>> {
         self.value_symbol_links.try_get_if_id_assigned(symbol)?.resolved_type.get()
     }
 
     /// What `get_type_of_symbol(symbol)` returns, without side effects, when that is a type it already resolved
-    /// for a value symbol (the fast path at its top); None otherwise.
+    /// for a value symbol (the fast path at its top) or a mapped type's property; None otherwise.
     pub(crate) fn cached_type_of_value_symbol(&self, symbol: P<Symbol>) -> Option<P<Type>> {
         let check_flags = symbol.check_flags();
         let value_symbol = !check_flags.intersects(CheckFlags::DeferredType)
-            && (check_flags.intersects(CheckFlags::Instantiated)
-                || !check_flags.intersects(CheckFlags::Mapped | CheckFlags::ReverseMapped)
+            && (check_flags.intersects(CheckFlags::Instantiated | CheckFlags::Mapped)
+                || !check_flags.intersects(CheckFlags::ReverseMapped)
                     && !symbol.flags().intersects(SymbolFlags::Accessor)
                     && symbol.flags().intersects(SymbolFlags::Variable | SymbolFlags::Property));
         if value_symbol { self.resolved_type_of_value_symbol(symbol) } else { None }

@@ -13,7 +13,8 @@ pub struct InferenceKey {
 
 impl std::hash::Hash for InferenceKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Preserve every key field in two words, avoiding a separate hash mix for each small field.
+        // Preserve every key field in two words, avoiding a separate hash mix for each small field (Go's `invokeOnce`
+        // packs the same fields into a `CacheHashKey`).
         let types = u64::from(self.source.0) | (u64::from(self.target.0) << 32);
         let inference = u64::from(self.priority.memo_bits())
             | (u64::from(self.contravariant) << 32)
@@ -38,8 +39,8 @@ pub struct InferenceState {
     // Scratch owned by this checker's inference-state pool. Forks start with an empty pool, so a
     // frozen seed's unused states are never reused and this table needs no shared-graph overlay.
     pub(crate) visited: RefCell<FxHashMap<InferenceKey, InferencePriority>>,
-    pub(crate) source_stack: RefCell<Vec<P<Type>>>,
-    pub(crate) target_stack: RefCell<Vec<P<Type>>>,
+    pub(crate) source_stack: RefCell<Vec<RelaterStackEntry>>,
+    pub(crate) target_stack: RefCell<Vec<RelaterStackEntry>>,
     pub(crate) next: Cell<Option<P<InferenceState>>>,
     /// The walk called `clear_cached_inferences` (the inference memo, infermemo.rs).
     pub(crate) cleared_inferences: Cell<bool>,

@@ -2666,9 +2666,9 @@ impl Checker {
         construct_signatures: &[P<Signature>],
         index_infos: &[P<IndexInfo>],
     ) {
-        // A class or interface sets its own members, then again with the inherited ones: drop what isWeakType
-        // memoized in between. The memo lives on object types only; a union keeps `NonNullableUnion` and an
-        // intersection its `ShouldNormalize` memo in the same bits.
+        // A type may set its members more than once (empty while they are computed, then the real ones): drop what
+        // isWeakType memoized in between. The memo lives on object types only; a union keeps `NonNullableUnion` and
+        // an intersection its `ShouldNormalize` memo in the same bits.
         let mut object_flags = t.object_flags_lazy() | ObjectFlags::MembersResolved;
         if t.flags().intersects(TypeFlags::Object) {
             object_flags &= !ObjectFlags::WeakTypeMemo;
@@ -2676,7 +2676,7 @@ impl Checker {
         t.object_flags.set(object_flags);
         let data = t.as_structured_type();
         data.set_members(members);
-        let properties = self.get_named_members(members, t.symbol());
+        let properties = self.get_named_members(members);
         data.set_properties(alloc_vec(properties));
         if call_signatures.is_empty() {
             if construct_signatures.is_empty() {
@@ -2873,20 +2873,26 @@ impl Checker {
     }
 
     // checker.go:25743
+    #[inline]
     pub(crate) fn get_regular_type_of_literal_type(&mut self, t: P<Type>) -> P<Type> {
         if t.flags().intersects(TypeFlags::Freshable) {
             return t.as_literal_type().regular_type.get().unwrap();
         }
         if t.flags().intersects(TypeFlags::Union) {
-            let u = t.as_union_type();
-            if u.regular_type().is_none() {
-                u.set_regular_type(
-                    self.map_type(t, |c, t| Some(c.get_regular_type_of_literal_type(t))),
-                );
-            }
-            return u.regular_type().unwrap();
+            return self.get_regular_type_of_union_type(t);
         }
         t
+    }
+
+    #[inline(never)]
+    fn get_regular_type_of_union_type(&mut self, t: P<Type>) -> P<Type> {
+        let u = t.as_union_type();
+        if u.regular_type().is_none() {
+            u.set_regular_type(
+                self.map_type(t, |c, t| Some(c.get_regular_type_of_literal_type(t))),
+            );
+        }
+        u.regular_type().unwrap()
     }
 
     // checker.go:25757

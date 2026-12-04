@@ -1,7 +1,7 @@
 use tsrs_core::collections::Set;
 use tsrs_lsproto as lsproto;
 
-const EXCESSIVE_CHANGE_THRESHOLD: usize = 1000;
+pub(crate) const EXCESSIVE_CHANGE_THRESHOLD: usize = 1000;
 
 pub trait FileChangeExpander {
     fn expand_file_changes(&self, summary: FileChangeSummary) -> FileChangeSummary;
@@ -53,6 +53,9 @@ pub struct FileChangeSummary {
     // Only set when file watching is enabled
     pub deleted: Set<lsproto::DocumentUri>,
 
+    // DiskChanged records disk changes, including those hidden by overlays, for consumers that read directly from disk.
+    pub disk_changed: Set<lsproto::DocumentUri>,
+
     // IncludesWatchChangeOutsideNodeModules is true if the summary includes a create, change, or delete watch
     // event of a file outside a node_modules directory.
     pub includes_watch_change_outside_node_modules: bool,
@@ -61,13 +64,13 @@ pub struct FileChangeSummary {
 }
 
 impl FileChangeSummary {
-    // filechange.go:58 (Go's value receiver copies the struct and clones the sets; Rust `clone` does both)
+    // filechange.go:61 (Go's value receiver copies the struct and clones the sets; Rust `clone` does both)
     #[must_use]
     pub(crate) fn clone_summary(&self) -> FileChangeSummary {
         self.clone()
     }
 
-    // filechange.go:66
+    // filechange.go:70
     pub fn is_empty(&self) -> bool {
         !self.invalidate_all
             && self.opened.0.is_empty()
@@ -76,22 +79,23 @@ impl FileChangeSummary {
             && self.changed.len() == 0
             && self.created.len() == 0
             && self.deleted.len() == 0
+            && self.disk_changed.len() == 0
     }
 
-    // filechange.go:70
+    // filechange.go:74
     pub(crate) fn has_excessive_watch_events(&self) -> bool {
         self.invalidate_all
             || self.created.len() + self.deleted.len() + self.changed.len()
                 > EXCESSIVE_CHANGE_THRESHOLD
     }
 
-    // filechange.go:74
+    // filechange.go:78
     pub(crate) fn has_excessive_non_create_watch_events(&self) -> bool {
         self.invalidate_all || self.deleted.len() + self.changed.len() > EXCESSIVE_CHANGE_THRESHOLD
     }
 }
 
-// filechange.go:79
+// filechange.go:83
 // mergeFileChangeSummary merges src into dst, combining their change sets.
 pub(crate) fn merge_file_change_summary(dst: &mut FileChangeSummary, src: &FileChangeSummary) {
     if src.is_empty() {
@@ -106,6 +110,8 @@ pub(crate) fn merge_file_change_summary(dst: &mut FileChangeSummary, src: &FileC
     dst.created.m.extend(src.created.keys().iter().map(std::clone::Clone::clone));
     // pure set union into dst; Go ranges the set too
     dst.deleted.m.extend(src.deleted.keys().iter().map(std::clone::Clone::clone));
+    // pure set union into dst; Go ranges the set too
+    dst.disk_changed.m.extend(src.disk_changed.keys().iter().map(std::clone::Clone::clone));
     if src.includes_watch_change_outside_node_modules {
         dst.includes_watch_change_outside_node_modules = true;
     }

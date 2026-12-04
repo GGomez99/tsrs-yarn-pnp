@@ -12,7 +12,7 @@ use tsrs_module::{
 };
 use tsrs_tsoptions as tsoptions;
 
-use crate::file_include::{FileIncludeKind, FileIncludeReason};
+use crate::file_include::{FileIncludeKind, FileIncludeReason, SyntheticImportKind};
 use crate::fileloader::{
     DuplicateSourceFile, FileLoader, JsxRuntimeImportSpecifier, LibFile, PrefetchedResolutions,
     ProcessedFiles, RedirectsFile, parse_options_for, prefetch_resolutions, source_file_meta_data,
@@ -41,7 +41,7 @@ pub struct ParseTask {
     pub(crate) increase_depth: bool,
     pub(crate) elide_on_depth: bool,
     pub(crate) include_reason: Option<P<FileIncludeReason>>,
-    pub(crate) package_id: PackageId,
+    pub(crate) package_id: Option<&'static PackageId>,
     loaded_task: Option<TaskId>,
     // Everything only a loaded (or metadata-prefetched) task fills, allocated on the first write: most tasks are
     // one per import edge and only point at the task that loads their file (`loaded_task`, filesParser::start).
@@ -98,7 +98,7 @@ impl ParseTask {
             increase_depth: false,
             elide_on_depth: false,
             include_reason: None,
-            package_id: PackageId::default(),
+            package_id: None,
             loaded_task: None,
             data: None,
             data_id: NO_DATA,
@@ -156,6 +156,15 @@ fn task_needs_parse(loader: &FileLoader, t: TaskId) -> bool {
         return false;
     }
     if tspath::has_extension(&task.normalized_file_path) {
+        if !task.is_content_mapper_supplemental
+            && loader
+                .opts
+                .config
+                .content_mapper_file_matcher()
+                .is_unclaimed(&task.normalized_file_path)
+        {
+            return false;
+        }
         let allow_non_ts_extensions =
             loader.opts.config.compiler_options().unwrap().allow_non_ts_extensions.is_true();
         if !allow_non_ts_extensions {
@@ -197,6 +206,22 @@ fn load(t: TaskId, loader: &mut FileLoader) {
         && loader.tasks[t].file.is_none()
         && tspath::has_extension(&loader.tasks[t].normalized_file_path)
     {
+        if loader
+            .opts
+            .config
+            .content_mapper_file_matcher()
+            .is_unclaimed(&loader.tasks[t].normalized_file_path)
+        {
+            let include_reason = loader.tasks[t].include_reason;
+            let normalized_file_path = loader.tasks[t].normalized_file_path.to_string();
+            loader.tasks[t].data().processing_diagnostics.push(ProcessingDiagnostic::explaining(IncludeExplainingDiagnostic {
+                file: None,
+                diagnostic_reason: include_reason,
+                message: &diagnostics::FILE_0_HAS_A_REGISTERED_CONTENT_MAPPER_EXTENSION_BUT_DOES_NOT_MATCH_ANY_CONTENT_MAPPER_S_INCLUDE,
+                args: vec![normalized_file_path],
+            }));
+            return;
+        }
         let compiler_options = loader.opts.config.compiler_options().unwrap();
         let allow_non_ts_extensions = compiler_options.allow_non_ts_extensions.is_true();
         if !allow_non_ts_extensions {
@@ -293,7 +318,7 @@ fn load(t: TaskId, loader: &mut FileLoader) {
                 FileIncludeKind::LibReferenceDirective,
                 loader.tasks[t].reason_path(),
                 Some(index),
-                None,
+                SyntheticImportKind::None,
             );
             if let Some(name) = tsoptions::get_lib_file_name(&lib.file_name) {
                 let lib_file = loader.path_for_lib_file(&name);
@@ -304,7 +329,7 @@ fn load(t: TaskId, loader: &mut FileLoader) {
                         increase_depth: false,
                         elide_on_depth: false,
                         include_reason,
-                        package_id: PackageId::default(),
+                        package_id: None,
                     },
                     Some(lib_file),
                 );
@@ -389,7 +414,17 @@ pub struct ResolvedRef {
     pub(crate) increase_depth: bool,
     pub(crate) elide_on_depth: bool,
     pub(crate) include_reason: P<FileIncludeReason>,
-    pub(crate) package_id: PackageId,
+    pub(crate) package_id: Option<&'static PackageId>,
+}
+
+// filesparser.go:220
+// packageIdRef returns id, or nil if id is empty. Pointing into an existing
+// resolution keeps the commonly empty ID out of every parse task.
+pub fn package_id_ref(id: &'static PackageId) -> Option<&'static PackageId> {
+    if id.name.is_empty() {
+        return None;
+    }
+    Some(id)
 }
 
 pub struct ParseTaskData {
@@ -570,11 +605,15 @@ impl Speculation<'_> {
             return false;
         }
         // A content-mapped file is transformed by an external mapper, and a failed transform counts towards the
-        // mapper's failure budget: it is parsed only by the round that loads it, never ahead of it.
-        if tspath::file_extension_is_one_of(
+        // mapper's failure budget: it is parsed only by the round that loads it, never ahead of it. A file with a
+        // mapper extension that no mapper's include claims is not parsed at all (`load` reports it).
+        if !tspath::get_longest_extension_from_path(
             file_name,
             &crate::fileloader::str_slice(ctx.content_mapper_extensions),
-        ) {
+            !ctx.host.fs().use_case_sensitive_file_names(),
+        )
+        .is_empty()
+        {
             return false;
         }
         if tspath::has_extension(file_name)
@@ -762,9 +801,9 @@ impl FilesParser {
 
         // Propagate packageId to data if we have one and data doesn't yet
         if loader.files_parser.datas[data].package_id.name.is_empty()
-            && !loader.tasks[task].package_id.name.is_empty()
+            && let Some(&package_id) = loader.tasks[task].package_id
         {
-            loader.files_parser.datas[data].package_id = loader.tasks[task].package_id;
+            loader.files_parser.datas[data].package_id = package_id;
         }
 
         let current_depth = if loader.tasks[task].increase_depth { depth + 1 } else { depth };

@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use crate::direct_bitflags as bitflags;
 use tsrs_core::sharedgraph::{OvCell, OvExact, OvOptionThinSliceCell, RawWord};
-use tsrs_core::{OptionThinSliceCell, TextPos, ThinSliceCell};
+use tsrs_core::{OptionThinSliceCell, TextPos, ThinSlice, ThinSliceCell};
 
 use crate::*;
 
@@ -115,6 +115,15 @@ impl<K: Eq + Hash + Clone + 'static, V: Clone + 'static> GoMap<K, V> {
         let scratch = tsrs_core::arena::scratch_contains(std::ptr::from_ref::<Self>(self) as usize);
         self.0.set(Some(P::new_in(scratch, RefCell::new(m))));
     }
+}
+
+// types.go:17
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct RelationCacheSizes {
+    pub assignable: usize,
+    pub identity: usize,
+    pub subtype: usize,
+    pub strict_subtype: usize,
 }
 
 // ParseFlags
@@ -520,7 +529,7 @@ pub struct AliasSymbolLinks {
 #[derive(Default)]
 pub struct ModuleSymbolLinks {
     pub(crate) resolved_exports: Cell<Option<P<SymbolTable>>>, // Resolved exports of module or combined early- and late-bound static members of a class.
-    pub(crate) type_only_export_star_map: GoMap<String, P<Node>>, // Set on a module symbol when some of its exports were resolved through a 'export type * from "mod"' declaration
+    pub(crate) type_only_export_star_map: GoMap<&'static str, P<Node>>, // Set on a module symbol when some of its exports were resolved through a 'export type * from "mod"' declaration
     pub(crate) exports_checked: Cell<bool>,
 }
 
@@ -759,8 +768,8 @@ const _: () = assert!(std::mem::size_of::<TypeNodeLinks>() == 8);
 
 #[derive(Default)]
 pub struct ComputedNameNodeLinks {
-    pub(crate) has_name: Cell<Option<bool>>, // If the node has a computable name (Go *bool: nil = not computed)
-    pub(crate) name: Cell<&'static str>,     // Resolved name associated with the type of the node
+    pub(crate) has_name: Cell<Tristate>, // If the node has a computable name
+    pub(crate) name: Cell<&'static str>, // Resolved name associated with the type of the node
 }
 
 // Links for enum members
@@ -2073,7 +2082,7 @@ pub struct ConstrainedType {
 //
 // Go now keeps members and properties inline, with optional signatures, index infos, and abstract-construct cache
 // in a cold extra record. Rust keeps all resolved members in one `StructuredMembers` record allocated on first write.
-// Many remain unresolved through lazy tables or unqueried union/intersection members, carrying one pointer instead of 48 bytes.
+// Many remain unresolved as unqueried union/intersection members, carrying one pointer instead of 48 bytes.
 // Reads of an absent record return the zero values (nil members, empty slices, count 0), exactly like reading the
 // unset fields; once allocated, every getter returns exactly what was last set (except that an empty index info
 // list reads as `&[]` until a non-empty one is set, see `CountOrIndexInfos`).
@@ -2085,9 +2094,10 @@ pub struct StructuredType {
 
 #[derive(Default)]
 struct StructuredMembers {
-    members: Cell<Option<P<SymbolTable>>>,
+    // Overlay cells: a lazily laid out type writes these after it is resolved (`get_members`, `get_properties`).
+    members: OvCell<Option<P<SymbolTable>>>,
     // `ThinSliceCell`s are one word each (`tsrs_core::ThinSlice`).
-    properties: ThinSliceCell<P<Symbol>>,
+    properties: OvCell<ThinSlice<P<Symbol>>>,
     signatures: ThinSliceCell<P<Signature>>, // Signatures (call + construct)
     // Count of call signatures, and index infos (2% of the resolved types on the private monorepo have any).
     count_or_index_infos: CountOrIndexInfos,
@@ -2180,13 +2190,15 @@ impl StructuredType {
     pub(crate) fn set_members(&self, members: Option<P<SymbolTable>>) {
         self.resolved_for_write().members.set(members);
     }
+    /// Go's `properties` field. For a class, interface or reference with a member layout it holds the properties
+    /// only once `Checker::get_properties` has instantiated them all; read them through that.
     #[inline]
-    pub fn properties(&self) -> &'static [P<Symbol>] {
-        self.resolved.get().map_or(&[], |r| r.properties.get())
+    pub(crate) fn properties(&self) -> &'static [P<Symbol>] {
+        self.resolved.get().map_or(&[], |r| r.properties.get().get())
     }
     #[inline]
     pub(crate) fn set_properties(&self, properties: &'static [P<Symbol>]) {
-        self.resolved_for_write().properties.set(properties);
+        self.resolved_for_write().properties.set(ThinSlice::new(properties));
     }
     /// Call signatures followed by construct signatures.
     #[inline]
@@ -2221,6 +2233,132 @@ impl StructuredType {
     pub(crate) fn construct_signatures(&self) -> &'static [P<Signature>] {
         &self.signatures()[self.call_signature_count()..]
     }
+}
+
+// Go's `StructuredType` member accessors that read its member layout (`getMember`, `getMembers`, `getPropertyAt`,
+// `getProperties`, `hasProperties`, `getLazyState`). They take the type, whose object flags say whether it has a
+// layout, and the checker that instantiates members on demand (Go's `t.checker`).
+impl Checker {
+    // types.go:1146
+    pub(crate) fn get_member(&mut self, t: P<Type>, name: &str) -> Option<P<Symbol>> {
+        self.get_member_hashed(t, ast::HashedName::new(name))
+    }
+
+    /// `get_member` of a name hashed beforehand.
+    pub(crate) fn get_member_hashed(
+        &mut self,
+        t: P<Type>,
+        key: ast::HashedName<'_>,
+    ) -> Option<P<Symbol>> {
+        if let Some(members) = t.as_structured_type().members() {
+            return members.lookup_hashed(key);
+        }
+        let lazy = get_lazy_state(t)?;
+        let index = lazy.layout.members.index_of_hashed(key)?;
+        self.get_property_at(t, index)
+    }
+
+    // types.go:1161
+    pub(crate) fn get_members(&mut self, t: P<Type>) -> Option<P<SymbolTable>> {
+        let data = t.as_structured_type();
+        if data.members().is_none() {
+            let properties = self.get_properties(t);
+            if !properties.is_empty() {
+                let members = SymbolTable::with_capacity(properties.len());
+                for &member in properties {
+                    members.set(member.name(), member);
+                }
+                data.set_members(Some(members));
+            }
+        }
+        data.members()
+    }
+
+    // types.go:1173
+    pub(crate) fn get_property_at(&mut self, t: P<Type>, index: usize) -> Option<P<Symbol>> {
+        let Some(lazy) = get_lazy_state(t) else {
+            return Some(t.as_structured_type().properties()[index]);
+        };
+        let slots = lazy.get_slots();
+        let mut member = slots[index].get();
+        if member.is_none() {
+            let symbol = lazy.layout.members.symbol_at(index);
+            let base_index = lazy.layout.base_indices.get()[index];
+            if base_index < 0 {
+                let symbol_count = self.symbol_count;
+                member = Some(self.instantiate_symbol(symbol, lazy.mapper.get()));
+                self.layout_member_symbols_created += u64::from(self.symbol_count - symbol_count);
+            } else {
+                member = self.get_property_of_type(
+                    lazy.base_types.get()[base_index as usize],
+                    symbol.name(),
+                );
+            }
+            slots[index].set(member);
+        }
+        member
+    }
+
+    // types.go:1194
+    pub(crate) fn get_properties(&mut self, t: P<Type>) -> &'static [P<Symbol>] {
+        if let Some(lazy) = get_lazy_state(t)
+            && !lazy.properties_resolved.get()
+        {
+            let count = lazy.layout.members.len();
+            for i in 0..count {
+                self.get_property_at(t, i);
+            }
+            lazy.properties_resolved.set(true);
+            if let Some(slots) = lazy.slots.get() {
+                t.as_structured_type()
+                    .set_properties(alloc_vec(slots.iter().filter_map(OvCell::get).collect()));
+            }
+        }
+        t.as_structured_type().properties()
+    }
+}
+
+/// tsrs: what `get_member(t, key.name)` returns when that is known without instantiating a member: `Some(None)`
+/// for no member, `Some(Some(member))` for a member in `t`'s members or an instantiated layout slot, `None` when the
+/// lookup would instantiate the member.
+#[expect(
+    clippy::option_option,
+    reason = "The outer option records whether a result is available; the inner option records an absent value."
+)]
+pub(crate) fn peek_member_hashed(
+    t: P<Type>,
+    key: ast::HashedName<'_>,
+) -> Option<Option<P<Symbol>>> {
+    if let Some(members) = t.as_structured_type().members() {
+        return Some(members.lookup_hashed(key));
+    }
+    let Some(lazy) = get_lazy_state(t) else {
+        return Some(None);
+    };
+    let Some(index) = lazy.layout.members.index_of_hashed(key) else {
+        return Some(None);
+    };
+    lazy.slots.get().and_then(|slots| slots[index].get()).map(Some)
+}
+
+// types.go:1204
+pub(crate) fn has_properties(t: P<Type>) -> bool {
+    if !t.as_structured_type().properties().is_empty() {
+        return true;
+    }
+    let Some(lazy) = get_lazy_state(t) else {
+        return false;
+    };
+    !lazy.layout.members.is_empty()
+}
+
+// types.go:1215
+#[inline]
+pub(crate) fn get_lazy_state(t: P<Type>) -> Option<P<LazyState>> {
+    if t.object_flags().intersects(ObjectFlags::ClassOrInterface | ObjectFlags::Reference) {
+        return t.as_type_reference().lazy.get();
+    }
+    None
 }
 
 // Except for tuple type references and reverse mapped types, all object types have an associated symbol.
@@ -2283,8 +2421,42 @@ pub struct TypeReference {
     object_type: ObjectType,
     pub(crate) node: Cell<Option<P<Node>>>, // TypeReferenceNode | ArrayTypeNode | TupleTypeNode when deferred, else nil
     pub(crate) resolved_type_arguments: OvOptionThinSliceCell<P<Type>>, // nil = not computed (Go tests against nil)
+    pub(crate) lazy: OvCell<Option<P<LazyState>>>, // Resolved member layout and instantiation state
 }
 embeds!(TypeReference, object_type, ObjectType);
+
+/// Go `LazyState`.
+pub struct LazyState {
+    pub(crate) layout: P<MemberLayout>,
+    pub(crate) mapper: MapperCell,
+    pub(crate) base_types: ThinSlice<P<Type>>,
+    pub(crate) properties_resolved: OvCell<bool>,
+    // Go fills `t.properties` slot by slot; here the slots live in the state, and `t.properties` is set from them
+    // once all are filled (`Checker::get_properties`). Allocated on first use, like Go's list.
+    pub(crate) slots: OvOptionThinSliceCell<OvCell<Option<P<Symbol>>>>,
+}
+
+impl LazyState {
+    /// Go allocates `t.properties` with a nil slot per member on first use; the slots are kept in the lazy state
+    /// here, and `Checker::get_properties` stores the filled list in `t.properties`.
+    pub(crate) fn get_slots(&self) -> &'static [OvCell<Option<P<Symbol>>>] {
+        self.slots.get().unwrap_or_else(|| {
+            let slots = alloc_vec(
+                std::iter::repeat_with(OvCell::default).take(self.layout.members.len()).collect(),
+            );
+            self.slots.set(Some(slots));
+            slots
+        })
+    }
+}
+
+/// Go `MemberLayout`.
+pub struct MemberLayout {
+    pub(crate) id: u32,                      // Unique identifier for the member layout
+    pub(crate) members: SymbolTable, // Uninstantiated symbols keyed by property name; an entry's position is its slot
+    pub(crate) base_indices: ThinSlice<i32>, // Indices of base types for each member (-1 if locally declared)
+    pub(crate) layout_properties: OvOptionThinSliceCell<P<Symbol>>, // Lazily created list of layout properties (the symbols in members)
+}
 
 // InterfaceType (when generic, serves as reference to instantiation of itself)
 

@@ -997,7 +997,9 @@ impl Checker {
         let left_len = if left.flags().intersects(TypeFlags::Object)
             && left.object_flags_lazy().intersects(ObjectFlags::MembersResolved)
         {
-            left.as_structured_type().properties().len()
+            get_lazy_state(left).map_or(left.as_structured_type().properties().len(), |lazy| {
+                lazy.layout.members.len()
+            })
         } else {
             0
         };
@@ -1814,10 +1816,13 @@ impl Checker {
         } else if crate::is_type_assertion(node) {
             t
         } else {
-            // tsrs-only: the contextual type isConstContext computed, if it did; nothing between changes it.
+            // tsrs-only: the contextual type isConstContext computed, if it did; nothing between changes it. Go computes
+            // it again, and Go-compatible history does too: the instantiations it makes count toward the TS2589 budget.
             let contextual_type = match node_contextual_type {
-                Some(contextual_type) => contextual_type,
-                None => self.get_contextual_type(node, ContextFlags::None),
+                Some(contextual_type) if !tsrs_core::compat::go_compatible_history() => {
+                    contextual_type
+                }
+                _ => self.get_contextual_type(node, ContextFlags::None),
             };
             let instantiated =
                 self.instantiate_contextual_type(contextual_type, node, ContextFlags::None);
@@ -1826,7 +1831,21 @@ impl Checker {
     }
 
     // checker.go:14125
+    #[inline]
     pub(crate) fn get_resolved_symbol(&mut self, node: P<Node>) -> P<Symbol> {
+        // The cached symbol, read inlined and without creating links; the worker resolves it.
+        if let Some(symbol) = self
+            .symbol_node_links
+            .try_get_if_id_assigned(node)
+            .and_then(|links| links.resolved_symbol.get())
+        {
+            return symbol;
+        }
+        self.get_resolved_symbol_worker(node)
+    }
+
+    #[inline(never)]
+    fn get_resolved_symbol_worker(&mut self, node: P<Node>) -> P<Symbol> {
         let links = self.symbol_node_links.get(node);
         if links.resolved_symbol.get().is_none() {
             let mut symbol: Option<P<Symbol>> = None;
@@ -2123,20 +2142,27 @@ impl Checker {
 
     // checker.go:14289
     pub fn is_deprecated_symbol(&mut self, symbol: P<Symbol>) -> bool {
-        let parent_symbol = self.get_parent_of_symbol(symbol);
         let declarations = symbol.declarations();
-        if let Some(parent_symbol) = parent_symbol
-            && declarations.len() > 1
+        if declarations.len() > 1
+            && let Some(parent_symbol) = self.get_parent_of_symbol(symbol)
         {
             if parent_symbol.flags().intersects(SymbolFlags::Interface) {
                 return declarations.iter().any(|&d| self.is_deprecated_declaration(d));
             }
             return declarations.iter().all(|&d| self.is_deprecated_declaration(d));
         }
-        symbol.value_declaration().is_some()
-            && self.is_deprecated_declaration(symbol.value_declaration().unwrap())
-            || !declarations.is_empty()
-                && declarations.iter().all(|&d| self.is_deprecated_declaration(d))
+        let value_declaration = symbol.value_declaration();
+        if let Some(vd) = value_declaration
+            && self.is_deprecated_declaration(vd)
+        {
+            return true;
+        }
+        match declarations {
+            [] => false,
+            // The sole declaration is the value declaration, just found not deprecated.
+            &[d] if value_declaration == Some(d) => false,
+            _ => declarations.iter().all(|&d| self.is_deprecated_declaration(d)),
+        }
     }
 
     // checker.go:14301
@@ -2551,7 +2577,7 @@ impl Checker {
 
     // checker.go:14584
     pub fn get_merged_symbol(&mut self, symbol: P<Symbol>) -> P<Symbol> {
-        if let Some(&merged) = self.merged_symbols.get(&symbol) {
+        if let Some(merged) = self.merged_symbols.try_get(symbol).and_then(Cell::get) {
             return merged;
         }
         symbol
@@ -2568,7 +2594,7 @@ impl Checker {
 
     // checker.go:14601
     fn record_merged_symbol(&mut self, target: P<Symbol>, source: P<Symbol>) {
-        self.merged_symbols.insert(source, target);
+        self.merged_symbols.get(source).set(Some(target));
     }
 
     // checker.go:14605
@@ -3059,7 +3085,11 @@ impl Checker {
 
     // checker.go:14866
     // returns Option (Go returns nil when the module cannot be resolved).
-    pub(crate) fn get_target_of_namespace_import(&mut self, node: P<Node>) -> Option<P<Symbol>> {
+    pub(crate) fn get_target_of_namespace_import(
+        &mut self,
+        node: P<Node>,
+        dont_recursively_resolve: bool,
+    ) -> Option<P<Symbol>> {
         let module_specifier = Self::get_module_specifier_for_import_or_export(node).unwrap();
         let attributes_type = self.get_type_from_import_attributes(ast::get_import_attributes(
             node.parent().unwrap().parent().unwrap(),
@@ -3070,14 +3100,24 @@ impl Checker {
             false, /*ignoreErrors*/
             attributes_type,
         );
-        let resolved = immediate
-            .map(|immediate| self.resolve_es_module_symbol(immediate, node, module_specifier));
+        let resolved = immediate.map(|immediate| {
+            self.resolve_es_module_symbol(
+                immediate,
+                node,
+                module_specifier,
+                dont_recursively_resolve,
+            )
+        });
         self.mark_symbol_of_alias_declaration_if_type_only(Some(node), None);
         resolved
     }
 
     // checker.go:14874
-    pub(crate) fn get_target_of_namespace_export(&mut self, node: P<Node>) -> Option<P<Symbol>> {
+    pub(crate) fn get_target_of_namespace_export(
+        &mut self,
+        node: P<Node>,
+        dont_recursively_resolve: bool,
+    ) -> Option<P<Symbol>> {
         let module_specifier = Self::get_module_specifier_for_import_or_export(node);
         if let Some(module_specifier) = module_specifier {
             let attributes_type = self.get_type_from_import_attributes(ast::get_import_attributes(
@@ -3089,8 +3129,14 @@ impl Checker {
                 false, /*ignoreErrors*/
                 attributes_type,
             );
-            let resolved = immediate
-                .map(|immediate| self.resolve_es_module_symbol(immediate, node, module_specifier));
+            let resolved = immediate.map(|immediate| {
+                self.resolve_es_module_symbol(
+                    immediate,
+                    node,
+                    module_specifier,
+                    dont_recursively_resolve,
+                )
+            });
             self.mark_symbol_of_alias_declaration_if_type_only(Some(node), None);
             return resolved;
         }
@@ -3167,8 +3213,14 @@ impl Checker {
             return None;
         }
         let name_text = name.text();
-        let target_symbol =
-            module_symbol.map(|m| self.resolve_es_module_symbol(m, specifier, module_specifier));
+        let target_symbol = module_symbol.map(|m| {
+            self.resolve_es_module_symbol(
+                m,
+                specifier,
+                module_specifier,
+                false, /*dontRecursivelyResolve*/
+            )
+        });
         if let Some(target_symbol) = target_symbol {
             // Note: The empty string is a valid module export name:
             //
@@ -3573,7 +3625,6 @@ impl Checker {
                     );
                 }
             } else {
-                // Go's findInMap over the exports map (iteration order is unspecified in Go).
                 let mut exported_symbol: Option<P<Symbol>> = None;
                 if let Some(exports) = exports
                     && let Some(symbol) = exports.entries().into_iter().find_map(|(_, symbol)| {

@@ -1085,6 +1085,13 @@ pub struct VarianceStackEntry {
     pub(crate) type_parameters: &'static [P<Type>],
 }
 
+pub(crate) struct ResolvingObjectType {
+    pub(crate) t: P<Type>,                            // Type being resolved
+    pub(crate) mapper: Option<P<TypeMapper>>,         // Instantiation mapper
+    pub(crate) base_types: &'static [P<Type>],        // Instantiated base types
+    pub(crate) resolved_members: Option<SymbolTable>, // Members resolved by getDeclaredPropertyOfResolvingType
+}
+
 pub(crate) const MAX_SERIALIZATION_LEVEL: u32 = 2;
 
 // Checker
@@ -1167,13 +1174,19 @@ pub struct Checker {
     pub(crate) string_literal_types: StringLiteralTypes,
     pub(crate) number_literal_types: FxHashMap<Number, P<Type>>,
     pub(crate) nan_type: Option<P<Type>>,
-    pub(crate) bigint_literal_types: FxHashMap<PseudoBigInt, P<Type>>,
+    // hashbrown's map, so the API can look a value up by borrowed digits (`get_big_int_literal_type_exported`).
+    pub(crate) bigint_literal_types:
+        hashbrown::HashMap<PseudoBigInt, P<Type>, rustc_hash::FxBuildHasher>,
     pub(crate) enum_literal_types: FxHashMap<EnumLiteralKey, P<Type>>,
     pub(crate) enum_nan_literal_types: FxHashMap<P<Symbol>, P<Type>>,
     pub(crate) indexed_access_types: crate::basedmap::Based<PackedMap<CacheHashKey, P<Type>>>,
     /// `get_indexed_access_type_by_union_memoized` (`checker_13.rs`).
     pub(crate) indexed_access_union_memo: FxHashMap<(P<Type>, P<Type>, u32), Option<P<Type>>>,
+    /// How many times `forget_indexed_access_memo` emptied `indexed_access_union_memo`.
+    pub(crate) indexed_access_memo_resets: u32,
     pub(crate) template_literal_types: PackedMap<CacheHashKey, P<Type>>,
+    /// tsrs: `get_template_literal_type` results by its texts and types, keyed like `template_literal_types`.
+    pub(crate) template_literal_results: PackedMap<CacheHashKey, P<Type>>,
     pub(crate) string_mapping_types: FxHashMap<StringMappingKey, P<Type>>,
     pub(crate) unique_es_symbol_types: FxHashMap<P<Symbol>, P<Type>>,
     pub(crate) this_expando_kinds: FxHashMap<P<Symbol>, ThisAssignmentDeclarationKind>,
@@ -1218,7 +1231,7 @@ pub struct Checker {
     pub(crate) properties_types: FxHashMap<PropertiesTypesKey, P<Type>>,
     pub(crate) diagnostics: ast::DiagnosticsCollection,
     pub(crate) suggestion_diagnostics: ast::DiagnosticsCollection,
-    pub(crate) merged_symbols: crate::merged_symbols::MergedSymbols,
+    pub(crate) merged_symbols: SymbolLinkStore<Cell<Option<P<Symbol>>>>,
     pub(crate) merged_exports_checked: Set<P<Symbol>>,
     pub(crate) factory: ast::NodeFactory,
     pub(crate) node_links: LinkStore<Node, NodeLinks>,
@@ -1250,11 +1263,16 @@ pub struct Checker {
     pub(crate) source_file_links: LinkStore<SourceFile, SourceFileLinks>,
     pub(crate) reg_exp_scanner: Option<Box<Scanner>>,
     pub(crate) pattern_for_type: FxHashMap<P<Type>, P<Node>>,
-    pub(crate) lazy_member_tables:
-        crate::basedmap::Based<FxHashMap<P<Type>, P<LazyMemberTable>>, P<Type>>,
-    /// Per generic target, what `prepare_lazy_members` learned about its declared members for good
-    /// (`lazy_unaffected_members`).
-    pub(crate) lazy_unaffected: FxHashMap<P<Type>, crate::checker_09::LazyUnaffected>,
+    // Go `memberLayoutCount`, `memberLayoutCache`, `layoutMembers` and `layoutBaseIndices` (member layouts of
+    // classes, interfaces and their references, `resolve_object_type_members`).
+    pub(crate) member_layout_count: u32,
+    pub(crate) member_layout_cache:
+        crate::basedmap::Based<PackedMap<CacheHashKey, P<MemberLayout>>>,
+    pub(crate) layout_members: SymbolTable,
+    pub(crate) layout_base_indices: Vec<i32>,
+    /// Symbols created by instantiating declared members of member layouts (`get_property_at`; the infer memo's
+    /// shadow check allows them).
+    pub(crate) layout_member_symbols_created: u64,
     // Go `StructuredType.objectTypeWithoutAbstractConstructSignatures`: set only by the node builder, for few types,
     // so kept here instead of in every object, union and intersection type.
     pub(crate) object_types_without_abstract_construct_signatures: FxHashMap<P<Type>, P<Type>>,
@@ -1266,30 +1284,17 @@ pub struct Checker {
     pub(crate) lazy_mapped_tables:
         crate::basedmap::Based<FxHashMap<P<Type>, std::rc::Rc<LazyMappedTable>>, P<Type>>,
     /// `tsrs_core::lazymembers::enabled()` (`--fast` / `--lazyMembers`; `TSRS_LAZY_MEMBERS` overrides the preset): no lazy
-    /// table is created when false.
+    /// mapped table is created when false.
     pub(crate) lazy_members: bool,
-    /// Counter for mapped types whose members are being resolved (see `resolve_mapped_type_members`).
-    /// Used to avoid shortcuts that would bypass the empty-members guard on recursive resolution.
-    pub(crate) mapped_types_resolving: u32,
     /// `TSRS_DEEP_NESTED=shadow`: every deeply-nested test on a relater stack is also made without the
     /// stack's kept recursion identities, and the kept identities are recomputed; any difference panics
     /// (`relater_1.rs`).
     pub(crate) deep_nested_shadow: bool,
-    /// notes/mem-lazy.md L1: tuple references get lazy member tables too.
-    pub(crate) lazy_tuples: bool,
     /// site-counts profile: creation site of each instantiated symbol until its type is resolved.
     #[cfg(feature = "site-counts")]
     pub(crate) inst_symbol_sites: FxHashMap<P<Symbol>, &'static std::panic::Location<'static>>,
     /// notes/mem-lazy.md L5: conditional type instantiation without the composite mapper.
     pub(crate) lazy_cond_mapper: bool,
-    /// notes/mem-lazy.md L6: union/intersection property caches without the eager copy.
-    pub(crate) lazy_prop_cache: bool,
-    /// notes/mem-lazy.md L9: existence-only property queries in getUnmatchedProperties.
-    pub(crate) lazy_has_prop: bool,
-    /// notes/mem-lazy.md L10: getUnmatchedProperties walks lazy targets.
-    pub(crate) lazy_unmatched: bool,
-    /// notes/mem-lazy.md L11: empty-object tests on lazy tables.
-    pub(crate) lazy_empty: bool,
     pub lazy_member_stats: tsrs_core::lazymembers::LazyMemberStats,
     /// The member names of `Function`, `CallableFunction`, `NewableFunction` and `Object`, once all four are
     /// resolved (`may_be_augment_member`).
@@ -1307,10 +1312,10 @@ pub struct Checker {
     /// `members_reset_epoch` it was computed in and the positions of the constituents that can contribute.
     pub(crate) contextual_relevant:
         FxHashMap<(P<Type>, u32), Vec<(&'static str, u32, std::rc::Rc<[u32]>)>>,
-    /// `discriminant_property_types` (`relater_1.rs`): per (union, name hash), the name, the
-    /// `members_reset_epoch` it was computed in and, by constituent, the property type when known for good.
+    /// `discriminant_property_types` (`relater_1.rs`): per (union, name hash), the name (a checker-owned copy),
+    /// the `members_reset_epoch` it was computed in and, by constituent, the property type when known for good.
     pub(crate) discriminant_property_types:
-        FxHashMap<(P<Type>, u32), Vec<(&'static str, u32, std::rc::Rc<[Option<Option<P<Type>>>]>)>>,
+        FxHashMap<(P<Type>, u32), Vec<(&'static str, u32, DiscriminantPropertyTypes)>>,
     /// `constituent_flags` (`checker_13.rs`): the flags of the constituents of a large union or intersection,
     /// nested ones included.
     pub(crate) constituent_flags: FxHashMap<P<Type>, TypeFlags>,
@@ -1319,8 +1324,12 @@ pub struct Checker {
     pub(crate) intersection_recursion_ids: FxHashMap<P<Type>, &'static [u64]>,
     /// Bumped whenever a type's resolved members are reset (`get_base_types`, `canonicalize_base_type_cycles`).
     pub(crate) members_reset_epoch: u32,
-    /// Structured type member resolutions in progress: while any is, a member table may be incomplete.
+    /// Structured type member resolutions in progress, counting a lazy mapped-type member or index-info lookup
+    /// (`get_lazy_mapped_type_member`, `get_lazy_mapped_type_index_infos`) as one: while any is, a member table may be
+    /// incomplete.
     pub(crate) members_resolving: u32,
+    /// tsrs-only: in-progress resolutions `find_resolution_cycle_start_index` found (wrapping; `effect_free_since`).
+    pub(crate) resolution_cycles: u32,
     /// The last `program.get_emit_module_format_of_file` answer (`emit_module_format_of_file`).
     pub(crate) last_emit_module_format: Option<(P<SourceFile>, ModuleKind)>,
     pub(crate) context_free_types: FxHashMap<P<Node>, P<Type>>,
@@ -1450,6 +1459,7 @@ pub struct Checker {
     pub(crate) awaited_type_stack: Vec<P<Type>>,
     pub(crate) reverse_mapped_source_stack: Vec<P<Type>>,
     pub(crate) reverse_mapped_target_stack: Vec<P<Type>>,
+    pub(crate) resolving_object_type_stack: Vec<ResolvingObjectType>,
     pub(crate) reverse_expanding_flags: ExpandingFlags,
     pub(crate) free_relater: Option<P<Relater>>,
     pub(crate) subtype_relation: P<Relation>,
@@ -1561,16 +1571,16 @@ pub struct Checker {
     pub(crate) skip_direct_inference_nodes: Set<P<Node>>,
     pub(crate) ctx: Option<Context>, // Go nil until checkSourceFile
     pub(crate) active_mappers: Vec<P<TypeMapper>>,
+    /// One cache per depth of `active_mappers`; the ones past its length are cleared, kept for the next push (as Go
+    /// keeps them in the slice capacity).
     pub(crate) active_type_mappers_caches: Vec<PackedMap<CacheHashKey, P<Type>>>,
     // Mappers and inference contexts `getConditionalType` made, recycled when it returns (notes/mem-recycle.md).
     pub(crate) scratch_mappers: Vec<P<TypeMapper>>,
     pub(crate) scratch_contexts: Vec<P<InferenceContext>>,
     /// `getTailRecursionRoot` mappers with the type-argument lists made for them, recycled with `scratch_mappers`.
     pub(crate) scratch_mapper_lists: Vec<(P<TypeMapper>, &'static [P<Type>])>,
-    pub(crate) free_type_mapper_caches: Vec<PackedMap<CacheHashKey, P<Type>>>, // Rust-only: cleared maps for reuse (Go keeps them in the slice capacity)
     pub(crate) free_type_lists: Vec<Vec<P<Type>>>, // Rust-only: empty buffers for `instantiate_types_changed`
     pub(crate) free_strings: Vec<String>, // Rust-only: empty buffers for text built and dropped in one call
-    pub(crate) free_name_sets: Vec<FxHashSet<&'static str>>, // Rust-only: empty sets for names seen during one walk
     pub(crate) ambient_modules_once: bool, // Go sync.Once: true once ambient_modules has been computed
     pub(crate) ambient_modules: Vec<P<Symbol>>,
     pub(crate) within_unreachable_code: bool,
@@ -1581,6 +1591,13 @@ pub struct Checker {
     pub(crate) exports_by_target_index: FxHashMap<P<SymbolTable>, crate::printer::ExportsByTarget>,
     /// tsrs-only: the external modules by what they export, for `get_alternative_containing_modules` (printer.rs).
     pub(crate) module_export_index: crate::printer::ModuleExportIndex,
+    /// tsrs-only: self-contained `export *` barrel results reused across parent barrels when their subtrees are
+    /// disjoint from the current traversal's visited set.
+    pub(crate) export_star_cache: FxHashMap<P<Symbol>, ExportStarCacheEntry>,
+    /// tsrs-only: `export_star_cache` is neither read nor written until `initialize_checker` has merged the module
+    /// augmentations: merging one walks its target's `export *` chain, and a later augmentation can still add exports
+    /// to a module in that chain.
+    pub(crate) export_star_cache_enabled: bool,
     /// tsrs-only: the caches above are bypassed while this is nonzero: one per `resolve_alias` and module export
     /// table computation in progress, plus one until `initialize_checker` has merged the global and augmentation
     /// symbol tables.
@@ -1689,12 +1706,14 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         string_literal_types: StringLiteralTypes::default(),
         number_literal_types: FxHashMap::default(),
         nan_type: None,
-        bigint_literal_types: FxHashMap::default(),
+        bigint_literal_types: hashbrown::HashMap::default(),
         enum_literal_types: FxHashMap::default(),
         enum_nan_literal_types: FxHashMap::default(),
         indexed_access_types: crate::basedmap::Based::default(),
         indexed_access_union_memo: FxHashMap::default(),
+        indexed_access_memo_resets: 0,
         template_literal_types: PackedMap::default(),
+        template_literal_results: PackedMap::default(),
         string_mapping_types: FxHashMap::default(),
         unique_es_symbol_types: FxHashMap::default(),
         this_expando_kinds: FxHashMap::default(),
@@ -1734,7 +1753,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         properties_types: FxHashMap::default(),
         diagnostics: ast::DiagnosticsCollection::default(),
         suggestion_diagnostics: ast::DiagnosticsCollection::default(),
-        merged_symbols: crate::merged_symbols::MergedSymbols::default(),
+        merged_symbols: SymbolLinkStore::default(),
         merged_exports_checked: Set::new(),
         factory: ast::NodeFactory::default(),
         node_links: LinkStore::default(),
@@ -1766,23 +1785,20 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         source_file_links: LinkStore::default(),
         reg_exp_scanner: None,
         pattern_for_type: FxHashMap::default(),
-        lazy_member_tables: crate::basedmap::Based::default(),
-        lazy_unaffected: FxHashMap::default(),
+        member_layout_count: 0,
+        member_layout_cache: crate::basedmap::Based::default(),
+        layout_members: SymbolTable::default(),
+        layout_base_indices: Vec::new(),
+        layout_member_symbols_created: 0,
         object_types_without_abstract_construct_signatures: FxHashMap::default(),
         structured_type_base_constraints: FxHashMap::default(),
         object_type_instantiations: crate::basedmap::Based::default(),
         lazy_mapped_tables: crate::basedmap::Based::default(),
         lazy_members: tsrs_core::lazymembers::enabled(),
-        mapped_types_resolving: 0,
         deep_nested_shadow: std::env::var("TSRS_DEEP_NESTED").is_ok_and(|v| v == "shadow"),
-        lazy_tuples: tsrs_core::lazymembers::lazy_tuples(),
         #[cfg(feature = "site-counts")]
         inst_symbol_sites: FxHashMap::default(),
         lazy_cond_mapper: tsrs_core::lazymembers::lazy_cond_mapper(),
-        lazy_prop_cache: tsrs_core::lazymembers::lazy_prop_cache(),
-        lazy_has_prop: tsrs_core::lazymembers::lazy_has_prop(),
-        lazy_unmatched: tsrs_core::lazymembers::lazy_unmatched(),
-        lazy_empty: tsrs_core::lazymembers::lazy_empty(),
         lazy_member_stats: tsrs_core::lazymembers::LazyMemberStats::default(),
         augment_filter: None,
         unmatched_found_pool: Vec::new(),
@@ -1793,6 +1809,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         intersection_recursion_ids: FxHashMap::default(),
         members_reset_epoch: 0,
         members_resolving: 0,
+        resolution_cycles: 0,
         last_emit_module_format: None,
         context_free_types: FxHashMap::default(),
         any_type: dummy_type,
@@ -1918,6 +1935,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         awaited_type_stack: Vec::new(),
         reverse_mapped_source_stack: Vec::new(),
         reverse_mapped_target_stack: Vec::new(),
+        resolving_object_type_stack: Vec::new(),
         reverse_expanding_flags: ExpandingFlags::None,
         free_relater: None,
         subtype_relation: P::new(Relation::default()),
@@ -1989,10 +2007,8 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         scratch_mappers: Vec::new(),
         scratch_contexts: Vec::new(),
         scratch_mapper_lists: Vec::new(),
-        free_type_mapper_caches: Vec::new(),
         free_type_lists: Vec::new(),
         free_strings: Vec::new(),
-        free_name_sets: Vec::new(),
         ambient_modules_once: false,
         ambient_modules: Vec::new(),
         within_unreachable_code: false,
@@ -2001,6 +2017,8 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         deferred_diagnostic_callbacks: Vec::new(),
         exports_by_target_index: FxHashMap::default(),
         module_export_index: ModuleExportIndex::default(),
+        export_star_cache: FxHashMap::default(),
+        export_star_cache_enabled: false,
         alias_cache_blockers: 1,
         unassigned_type: dummy_type,
         type_to_string_nodebuilder: None,
@@ -2162,6 +2180,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
     c.initialize_iteration_resolvers();
     c.initialize_checker();
     c.alias_cache_blockers -= 1;
+    c.export_star_cache_enabled = true;
     c
 }
 
@@ -2236,7 +2255,9 @@ impl Checker {
             node_file_cache: Vec::new(),
             last_emit_module_format: None,
             indexed_access_union_memo: FxHashMap::default(),
+            indexed_access_memo_resets: 0,
             template_literal_types: base.template_literal_types.clone(),
+            template_literal_results: PackedMap::default(),
             string_mapping_types: base.string_mapping_types.clone(),
             unique_es_symbol_types: base.unique_es_symbol_types.clone(),
             this_expando_kinds: base.this_expando_kinds.clone(),
@@ -2276,7 +2297,7 @@ impl Checker {
             properties_types: base.properties_types.clone(),
             diagnostics: base.diagnostics.clone(),
             suggestion_diagnostics: base.suggestion_diagnostics.clone(),
-            merged_symbols: base.merged_symbols.clone(),
+            merged_symbols: base.merged_symbols.fork(),
             merged_exports_checked: base.merged_exports_checked.clone(),
             factory: ast::NodeFactory::default(),
             node_links: base.node_links.fork(),
@@ -2308,8 +2329,11 @@ impl Checker {
             source_file_links: base.source_file_links.fork(),
             reg_exp_scanner: None,
             pattern_for_type: base.pattern_for_type.clone(),
-            lazy_member_tables: crate::basedmap::Based::over(&base.lazy_member_tables),
-            lazy_unaffected: FxHashMap::default(),
+            member_layout_count: base.member_layout_count,
+            member_layout_cache: crate::basedmap::Based::over(&base.member_layout_cache),
+            layout_members: SymbolTable::default(),
+            layout_base_indices: Vec::new(),
+            layout_member_symbols_created: base.layout_member_symbols_created,
             object_types_without_abstract_construct_signatures: base
                 .object_types_without_abstract_construct_signatures
                 .clone(),
@@ -2319,16 +2343,10 @@ impl Checker {
             ),
             lazy_mapped_tables: crate::basedmap::Based::over(&base.lazy_mapped_tables),
             lazy_members: base.lazy_members,
-            mapped_types_resolving: base.mapped_types_resolving,
             deep_nested_shadow: base.deep_nested_shadow,
-            lazy_tuples: base.lazy_tuples,
             #[cfg(feature = "site-counts")]
             inst_symbol_sites: base.inst_symbol_sites.clone(),
             lazy_cond_mapper: base.lazy_cond_mapper,
-            lazy_prop_cache: base.lazy_prop_cache,
-            lazy_has_prop: base.lazy_has_prop,
-            lazy_unmatched: base.lazy_unmatched,
-            lazy_empty: base.lazy_empty,
             lazy_member_stats: base.lazy_member_stats,
             augment_filter: base.augment_filter,
             unmatched_found_pool: Vec::new(),
@@ -2339,6 +2357,7 @@ impl Checker {
             intersection_recursion_ids: FxHashMap::default(),
             members_reset_epoch: 0,
             members_resolving: 0,
+            resolution_cycles: 0,
             context_free_types: base.context_free_types.clone(),
             any_type: base.any_type,
             auto_type: base.auto_type,
@@ -2466,6 +2485,7 @@ impl Checker {
             awaited_type_stack: Vec::new(),
             reverse_mapped_source_stack: Vec::new(),
             reverse_mapped_target_stack: Vec::new(),
+            resolving_object_type_stack: Vec::new(),
             reverse_expanding_flags: base.reverse_expanding_flags,
             free_relater: None,
             subtype_relation: P::new(Relation::default()),
@@ -2564,10 +2584,8 @@ impl Checker {
             scratch_mappers: Vec::new(),
             scratch_contexts: Vec::new(),
             scratch_mapper_lists: Vec::new(),
-            free_type_mapper_caches: Vec::new(),
             free_type_lists: Vec::new(),
             free_strings: Vec::new(),
-            free_name_sets: Vec::new(),
             ambient_modules_once: base.ambient_modules_once,
             ambient_modules: base.ambient_modules.clone(),
             within_unreachable_code: base.within_unreachable_code,
@@ -2576,6 +2594,8 @@ impl Checker {
             deferred_diagnostic_callbacks: Vec::new(),
             exports_by_target_index: FxHashMap::default(),
             module_export_index: ModuleExportIndex::default(),
+            export_star_cache: FxHashMap::default(),
+            export_star_cache_enabled: base.export_star_cache_enabled,
             alias_cache_blockers: base.alias_cache_blockers,
             unassigned_type: base.unassigned_type,
             type_to_string_nodebuilder: None,
@@ -3366,17 +3386,12 @@ bitflags! {
     }
 }
 
-/// Go `*ExportCollision` in `ExportCollisionTable`: owned by the table here.
-///
-/// The table is local to one `getExportsOfModuleWorker` visit and nothing keeps a record past it, so an arena
-/// record (never freed) would only leak; owned records and their strings are dropped with the table
-/// (notes/mem-export-star-scratch.md).
-pub(crate) struct ExportCollision {
-    pub(crate) specifier_text: String,
-    pub(crate) exports_with_duplicate: Vec<P<Node>>,
+/// Cached resolved exports of a self-contained `export *` barrel (no `export type *`, no diagnostics, and no
+/// dependency on symbols already visited outside its own traversal).
+pub(crate) struct ExportStarCacheEntry {
+    pub(crate) exports: P<SymbolTable>,
+    pub(crate) subtree: Box<[P<Symbol>]>,
 }
-
-pub(crate) type ExportCollisionTable = FxHashMap<String, ExportCollision>;
 
 /// Go `type CacheHashKey xxh3.Uint128`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]

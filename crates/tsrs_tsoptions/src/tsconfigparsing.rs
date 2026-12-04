@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{
-    Diagnostic, Kind, Node, NodeFactory, SourceFile, SourceFileParseOptions,
+    Diagnostic, DiagnosticExt, Kind, Node, NodeFactory, SourceFile, SourceFileParseOptions,
     new_compiler_diagnostic, new_diagnostic,
 };
 use tsrs_core::collections::OrderedMap;
@@ -34,6 +34,7 @@ use crate::errors::{
     extra_key_diagnostics, extra_key_did_you_mean_diagnostics,
     get_compiler_option_value_type_string,
 };
+use crate::filematcher::{self, FileMatcher, new_file_matcher};
 use crate::parsedcommandline::ParsedCommandLine;
 use crate::parsedcommandline::get_content_mapper_output_extension;
 use crate::parsedoptions::ParsedOptions;
@@ -49,6 +50,8 @@ struct ExtendsResult {
     exclude: Option<Vec<CompilerOptionsValue>>,
     files: Option<Vec<CompilerOptionsValue>>,
     content_mappers: Option<Vec<CompilerOptionsValue>>,
+    content_mappers_config_file: String,
+    content_mapper_source_file: Option<P<SourceFile>>,
     compile_on_save: bool,
     extended_source_files: FxHashSet<String>,
 }
@@ -248,6 +251,9 @@ pub struct ParsedTsconfig {
     type_acquisition: Option<TypeAcquisition>,
     // Note that the case of the config path has not yet been normalized, as no files have been imported into the project yet
     extended_config_path: Option<Vec<String>>,
+    // The config file that declares `contentMappers`: this one, or the extended config the list is inherited from.
+    content_mappers_config_file: String,
+    content_mapper_source_file: Option<P<SourceFile>>,
 }
 
 fn parse_own_config_of_json_source_file(
@@ -389,9 +395,22 @@ fn parse_own_config_of_json_source_file(
             options: Some(compiler_options),
             type_acquisition: Some(type_acquisition),
             extended_config_path,
+            content_mappers_config_file: declaring_config_file(config_file_name, base_path),
+            content_mapper_source_file: None,
         },
         errors,
     )
+}
+
+// Go stores the rooted `configFileName` (tsconfigparsing.go:208 and :911). Go's `ParseExtendedConfig` passes an
+// extended config's full name (tsconfigparsing.go:995); tsrs's `parse_extended_config` passes its base name and its
+// directory as `base_path`, so join them: an inherited `contentMappers` list resolves its packages from the config
+// that declares it.
+fn declaring_config_file(config_file_name: &str, base_path: &str) -> String {
+    if config_file_name.is_empty() {
+        return String::new();
+    }
+    tspath::get_normalized_absolute_path(config_file_name, base_path)
 }
 
 fn initializer_of(property_assignment: P<Node>) -> P<Node> {
@@ -1075,9 +1094,17 @@ pub fn parse_config_file_text_to_json(
     (config, errors)
 }
 
+// tsconfigparsing.go:640
 pub trait ParseConfigHost: Send + Sync {
     fn fs(&self) -> &dyn FS;
     fn get_current_directory(&self) -> &str;
+
+    // The provided body is Go's `defaultParseConfigHost` (tsconfigparsing.go:658), which every host except the
+    // project system's config registry builder uses: it leaves external code authorization to the runExternalCode
+    // option.
+    fn is_content_mapper_package_allowed(&self, _package_directory: &str) -> bool {
+        true
+    }
 
     /// The Yarn Plug'n'Play API when the project is installed that way, so a config that extends a
     /// package and a content-mapper package resolve through the manifest.
@@ -1512,6 +1539,8 @@ fn parse_own_config_of_json(
         options: Some(options),
         type_acquisition: Some(type_acquisition),
         extended_config_path: Some(extended_config_path),
+        content_mappers_config_file: declaring_config_file(config_file_name, base_path),
+        content_mapper_source_file: None,
     };
     (parsed_config, errors)
 }
@@ -1669,10 +1698,16 @@ fn parse_config(
     let resolved_path =
         tspath::to_path(config_file_name, &base_path, host.fs().use_case_sensitive_file_names());
     let mut errors: Vec<P<Diagnostic>> = Vec::new();
-    if resolution_stack.contains(&resolved_path) {
+    if let Some(cycle_start) = resolution_stack.iter().position(|path| *path == resolved_path) {
+        let cycle = resolution_stack[cycle_start..]
+            .iter()
+            .map(Path::as_str)
+            .chain(std::iter::once(resolved_path.as_str()))
+            .collect::<Vec<_>>()
+            .join(" -> ");
         errors.push(new_compiler_diagnostic(
             &diagnostics::CIRCULARITY_DETECTED_WHILE_RESOLVING_CONFIGURATION_COLON_0,
-            &[],
+            &[&cycle],
         ));
         let result = if json.as_ref().map_or(0, OrderedMap::len) == 0 {
             ParsedTsconfig {
@@ -1683,6 +1718,8 @@ fn parse_config(
                 options: None,
                 type_acquisition: None,
                 extended_config_path: None,
+                content_mappers_config_file: String::new(),
+                content_mapper_source_file: None,
             }
         } else {
             let (raw_result, err) = convert_to_object(source_file.unwrap().source_file);
@@ -1692,6 +1729,8 @@ fn parse_config(
                 options: None,
                 type_acquisition: None,
                 extended_config_path: None,
+                content_mappers_config_file: String::new(),
+                content_mapper_source_file: None,
             }
         };
         return (result, errors);
@@ -1707,6 +1746,7 @@ fn parse_config(
         ),
     };
     errors.extend(err);
+    own_config.content_mapper_source_file = tsconfig_to_source_file(source_file);
     if let Some(options) = &mut own_config.options
         && options.paths.is_some()
     {
@@ -1727,6 +1767,8 @@ fn parse_config(
             exclude: None,
             files: None,
             content_mappers: None,
+            content_mappers_config_file: String::new(),
+            content_mapper_source_file: None,
             compile_on_save: false,
             extended_source_files: FxHashSet::default(),
         };
@@ -1757,6 +1799,8 @@ fn parse_config(
             && !raw.contains_key(&"contentMappers".to_string())
         {
             raw.insert("contentMappers".to_string(), CompilerOptionsValue::Array(content_mappers));
+            own_config.content_mappers_config_file = result.content_mappers_config_file;
+            own_config.content_mapper_source_file = result.content_mapper_source_file;
         }
         if result.compile_on_save && !raw.contains_key(&"compileOnSave".to_string()) {
             raw.insert(
@@ -1823,6 +1867,30 @@ fn apply_extended_config(
     }
     let extends_raw = &extended_config.raw;
     let mut relative_difference = String::new();
+    let mut rebase_extended_specs = |specs: &[CompilerOptionsValue]| -> Vec<CompilerOptionsValue> {
+        specs
+            .iter()
+            .map(|value| {
+                let CompilerOptionsValue::String(spec) = value else {
+                    return value.clone();
+                };
+                if starts_with_config_dir_template(spec) || tspath::is_rooted_disk_path(spec) {
+                    return value.clone();
+                }
+                if relative_difference.is_empty() {
+                    let t = ComparePathsOptions {
+                        use_case_sensitive_file_names: host.fs().use_case_sensitive_file_names(),
+                        current_directory: base_path.to_string(),
+                    };
+                    relative_difference = tspath::convert_to_relative_path(
+                        &tspath::get_directory_path(extended_config_path),
+                        &t,
+                    );
+                }
+                CompilerOptionsValue::String(tspath::combine_paths(&relative_difference, &[spec]))
+            })
+            .collect()
+    };
     let mut set_property_value = |property_name: &str, result: &mut ExtendsResult| {
         if let CompilerOptionsValue::Object(raw_map) = &own_config.raw
             && raw_map.contains_key(property_name)
@@ -1833,36 +1901,7 @@ fn apply_extended_config(
             && let CompilerOptionsValue::Object(raw_map) = extends_raw
             && let Some(CompilerOptionsValue::Array(slice)) = raw_map.get(property_name)
         {
-            let value: Vec<CompilerOptionsValue> = slice
-                .iter()
-                .map(|path| {
-                    let CompilerOptionsValue::String(path_str) = path else {
-                        return path.clone();
-                    };
-                    if starts_with_config_dir_template(path_str)
-                        || tspath::is_rooted_disk_path(path_str)
-                    {
-                        CompilerOptionsValue::String(path_str.clone())
-                    } else {
-                        if relative_difference.is_empty() {
-                            let t = ComparePathsOptions {
-                                use_case_sensitive_file_names: host
-                                    .fs()
-                                    .use_case_sensitive_file_names(),
-                                current_directory: base_path.to_string(),
-                            };
-                            relative_difference = tspath::convert_to_relative_path(
-                                &tspath::get_directory_path(extended_config_path),
-                                &t,
-                            );
-                        }
-                        CompilerOptionsValue::String(tspath::combine_paths(
-                            &relative_difference,
-                            &[path_str],
-                        ))
-                    }
-                })
-                .collect();
+            let value = rebase_extended_specs(slice);
             if property_name == "include" {
                 result.include = Some(value);
             } else if property_name == "exclude" {
@@ -1879,10 +1918,29 @@ fn apply_extended_config(
     if let CompilerOptionsValue::Object(extended_raw_map) = extends_raw
         && extended_raw_map.contains_key("contentMappers")
     {
+        result.content_mapper_source_file = extended_config.content_mapper_source_file;
         result.content_mappers = match extended_raw_map.get("contentMappers") {
             Some(CompilerOptionsValue::Array(a)) => Some(a.clone()),
             _ => None,
         };
+        result.content_mappers_config_file.clone_from(&extended_config.content_mappers_config_file);
+        result.content_mappers = result.content_mappers.take().map(|content_mappers| {
+            content_mappers
+                .into_iter()
+                .map(|value| {
+                    let CompilerOptionsValue::Object(mapper) = &value else {
+                        return value;
+                    };
+                    let Some(CompilerOptionsValue::Array(include)) = mapper.get("include") else {
+                        return value;
+                    };
+                    let mut mapper = mapper.clone();
+                    let include = CompilerOptionsValue::Array(rebase_extended_specs(include));
+                    mapper.insert("include".to_string(), include);
+                    CompilerOptionsValue::Object(mapper)
+                })
+                .collect()
+        });
     }
     if let CompilerOptionsValue::Object(extended_raw_map) = extends_raw
         && extended_raw_map.contains_key("compileOnSave")
@@ -1907,6 +1965,15 @@ struct PropOfRaw {
 
 fn is_string_value(value: &CompilerOptionsValue) -> bool {
     value.is_string()
+}
+
+// tsconfigparsing.go:1487, local to parseJsonConfigFileContentWorker. Go's `mapper` pointer is the mapper's position in
+// the worker's `content_mappers`.
+struct ExtensionOutput {
+    extension: String,
+    output: String,
+    mapper: usize,
+    mapped: bool,
 }
 
 // parseJsonConfigFileContentWorker parses the contents of a config file from json or json source file (tsconfig.json).
@@ -2142,9 +2209,20 @@ fn parse_json_config_file_content_worker(
         *source_file.config_file_specs.lock().unwrap() = Some(config_file_specs.clone());
     }
 
-    let content_mapper_source_file = source_file.map(|f| f.source_file);
+    let content_mapper_source_file = parsed_config.content_mapper_source_file;
     let mut content_mappers: Vec<Mapper> = Vec::new();
+    // Go `contentMapperIndices` maps each kept mapper to its index in the raw array; here it is parallel to
+    // `content_mappers`.
     let mut content_mapper_indices: Vec<usize> = Vec::new();
+    let mut containing_file = parsed_config.content_mappers_config_file.clone();
+    if containing_file.is_empty() {
+        containing_file = config_file_name.to_string();
+        if containing_file.is_empty() {
+            containing_file = tspath::combine_paths(&base_path_for_file_names, &["tsconfig.json"]);
+        }
+    }
+    let run_external_code =
+        parsed_config.options.as_ref().is_some_and(|o| o.run_external_code.is_true());
     let content_mappers_of_raw =
         get_prop_from_raw("contentMappers", &is_object, "object", &mut errors);
     for (i, element) in content_mappers_of_raw.slice_value.iter().flatten().enumerate() {
@@ -2156,10 +2234,67 @@ fn parse_json_config_file_content_worker(
                 get_content_mapper_syntax(content_mapper_source_file, Some(i), ""),
             )
         }));
-        if let Some(mapper) = mapper {
-            content_mappers.push(mapper);
-            content_mapper_indices.push(i);
+        let Some(mut mapper) = mapper else {
+            continue;
+        };
+        let raw_mapper = element.as_object().unwrap();
+        if run_external_code {
+            let (manifest, package_directory, diagnostic) =
+                resolve_content_mapper_manifest(host, &containing_file, &mapper.definition.package);
+            mapper.package_directory = package_directory;
+            if let Some(diagnostic) = diagnostic {
+                errors.push(set_content_mapper_diagnostic_location(
+                    diagnostic,
+                    content_mapper_source_file,
+                    get_content_mapper_syntax(content_mapper_source_file, Some(i), "package"),
+                ));
+            } else {
+                mapper.manifest = manifest;
+                // Go `mapper.Extensions == nil`: a present but invalid "extensions" already dropped the mapper.
+                if !raw_mapper.contains_key("extensions") {
+                    let Some(default_extensions) = mapper.manifest.default_extensions.clone()
+                    else {
+                        errors.push(set_content_mapper_diagnostic_location(
+                            new_compiler_diagnostic(
+                                &diagnostics::CONTENT_MAPPER_0_MUST_SPECIFY_EXTENSIONS_IN_TSCONFIG_OR_ITS_PACKAGE_MANIFEST,
+                                &[&mapper.definition.package],
+                            ),
+                            content_mapper_source_file,
+                            get_content_mapper_syntax(content_mapper_source_file, Some(i), "package"),
+                        ));
+                        continue;
+                    };
+                    mapper.definition.extensions = default_extensions;
+                }
+                if !raw_mapper.contains_key("outputExtensions") {
+                    mapper
+                        .definition
+                        .output_extensions
+                        .clone_from(&mapper.manifest.default_output_extensions);
+                    mapper.definition.output_extensions_present =
+                        mapper.manifest.default_output_extensions_present;
+                }
+            }
         }
+        for spec in mapper.definition.include.iter().flatten() {
+            if let Some(diagnostic) = spec_to_diagnostic(spec, true, &base_path_for_file_names) {
+                errors.push(set_content_mapper_diagnostic_location(
+                    new_compiler_diagnostic(diagnostic, &[spec]),
+                    content_mapper_source_file,
+                    get_content_mapper_syntax(content_mapper_source_file, Some(i), "include"),
+                ));
+            }
+        }
+        if let Some(include) = &mapper.definition.include
+            && let Some(substituted) = get_substituted_string_array_with_config_dir_template(
+                include,
+                &base_path_for_file_names,
+            )
+        {
+            mapper.definition.include = Some(substituted);
+        }
+        content_mappers.push(mapper);
+        content_mapper_indices.push(i);
     }
     let total_content_mapper_extensions: usize =
         content_mappers.iter().map(|m| m.definition.extensions.len()).sum();
@@ -2172,15 +2307,24 @@ fn parse_json_config_file_content_worker(
     let canonical_extension = |extension: &str| {
         tspath::get_canonical_file_name(extension, host.fs().use_case_sensitive_file_names())
     };
+    let raw_mapper_at = |index: usize| {
+        content_mappers_of_raw.slice_value.as_ref().unwrap()[index].as_object().unwrap()
+    };
     for (j, mapper) in content_mappers.iter_mut().enumerate() {
+        let index = content_mapper_indices[j];
+        let raw_mapper = raw_mapper_at(index);
         let mut valid_extensions: Vec<String> =
             Vec::with_capacity(mapper.definition.extensions.len());
+        let mut seen_mapper_extensions: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(
+            mapper.definition.extensions.len(),
+            rustc_hash::FxBuildHasher,
+        );
         for ext in &mapper.definition.extensions {
-            let ext_node = get_content_mapper_extension_syntax(
-                content_mapper_source_file,
-                content_mapper_indices[j],
-                ext,
-            );
+            let ext_node = if raw_mapper.contains_key("extensions") {
+                get_content_mapper_extension_syntax(content_mapper_source_file, index, ext)
+            } else {
+                get_content_mapper_syntax(content_mapper_source_file, Some(index), "package")
+            };
             let canonical_ext = canonical_extension(ext);
             if !ext.starts_with('.') {
                 errors.push(set_content_mapper_diagnostic_location(
@@ -2203,24 +2347,32 @@ fn parse_json_config_file_content_worker(
             } else if has_reserved_source_extension(ext) {
                 errors.push(set_content_mapper_diagnostic_location(
                     new_compiler_diagnostic(
-                        &diagnostics::CONTENT_MAPPER_FILE_EXTENSION_0_IS_A_BUILT_IN_EXTENSION_AND_CANNOT_BE_REGISTERED_BY_A_CONTENT_MAPPER,
-                        &[ext],
-                    ),
-                    content_mapper_source_file,
-                    ext_node,
-                ));
-            } else if !seen_content_mapper_extensions.insert(canonical_ext) {
-                errors.push(set_content_mapper_diagnostic_location(
-                    new_compiler_diagnostic(
-                        &diagnostics::CONTENT_MAPPER_FILE_EXTENSION_0_IS_REGISTERED_BY_MORE_THAN_ONE_CONTENT_MAPPER,
+                        &diagnostics::CONTENT_MAPPER_FILE_EXTENSION_0_CANNOT_BE_REGISTERED_BECAUSE_IT_ENDS_IN_A_BUILT_IN_EXTENSION,
                         &[ext],
                     ),
                     content_mapper_source_file,
                     ext_node,
                 ));
             } else {
-                content_mapper_extensions.push(ext.clone());
-                valid_extensions.push(ext.clone());
+                let seen_by_mapper = seen_mapper_extensions.contains(&canonical_ext);
+                let seen_by_fallback = seen_content_mapper_extensions.contains(&canonical_ext);
+                if seen_by_mapper || seen_by_fallback && mapper.definition.include.is_none() {
+                    errors.push(set_content_mapper_diagnostic_location(
+                        new_compiler_diagnostic(
+                            &diagnostics::CONTENT_MAPPER_FILE_EXTENSION_0_IS_REGISTERED_BY_MORE_THAN_ONE_CONTENT_MAPPER,
+                            &[ext],
+                        ),
+                        content_mapper_source_file,
+                        ext_node,
+                    ));
+                } else {
+                    if mapper.definition.include.is_none() {
+                        seen_content_mapper_extensions.insert(canonical_ext.clone());
+                    }
+                    seen_mapper_extensions.insert(canonical_ext);
+                    content_mapper_extensions.push(ext.clone());
+                    valid_extensions.push(ext.clone());
+                }
             }
         }
         mapper.definition.extensions = valid_extensions;
@@ -2229,7 +2381,7 @@ fn parse_json_config_file_content_worker(
         for (source_extension, output_extension) in output_extensions {
             let output_extensions_node = get_content_mapper_syntax(
                 content_mapper_source_file,
-                Some(content_mapper_indices[j]),
+                Some(index),
                 "outputExtensions",
             );
             for extension in [source_extension, output_extension] {
@@ -2254,9 +2406,11 @@ fn parse_json_config_file_content_worker(
                     ));
                 }
             }
-            if !mapper.definition.extensions.iter().any(|extension| {
-                canonical_extension(extension) == canonical_extension(source_extension)
-            }) {
+            if raw_mapper.contains_key("outputExtensions")
+                && !mapper.definition.extensions.iter().any(|extension| {
+                    canonical_extension(extension) == canonical_extension(source_extension)
+                })
+            {
                 errors.push(set_content_mapper_diagnostic_location(
                     new_compiler_diagnostic(
                         &diagnostics::CONTENT_MAPPER_OUTPUT_EXTENSION_MAPPING_SOURCE_0_IS_NOT_REGISTERED_BY_THIS_CONTENT_MAPPER,
@@ -2268,9 +2422,7 @@ fn parse_json_config_file_content_worker(
             }
         }
     }
-    if !content_mappers.is_empty()
-        && !parsed_config.options.as_ref().is_some_and(|o| o.run_external_code.is_true())
-    {
+    if !content_mappers.is_empty() && !run_external_code {
         errors.push(set_content_mapper_diagnostic_location(
             new_compiler_diagnostic(&diagnostics::CONTENT_MAPPERS_REQUIRE_THE_RUN_EXTERNAL_CODE_COMMAND_LINE_FLAG_TO_BE_ENABLED, &[]),
             content_mapper_source_file,
@@ -2279,46 +2431,16 @@ fn parse_json_config_file_content_worker(
         // Without the flag the mappers are not trusted to run, so drop them entirely: their extensions are
         // not registered and their files are not intercepted (they are treated as unknown foreign files).
         content_mappers = Vec::new();
+        content_mapper_indices = Vec::new();
         content_mapper_extensions = Vec::new();
     } else if !content_mappers.is_empty() {
-        // Resolve each mapper's package.json now so its name, version, and run command are available to
-        // everything downstream (diagnostics, build-info staleness) without executing anything.
-        let containing_file = if config_file_name.is_empty() {
-            tspath::combine_paths(&base_path_for_file_names, &["tsconfig.json"])
-        } else {
-            config_file_name.to_string()
-        };
         let mut resolved_content_mappers: Vec<Mapper> = Vec::with_capacity(content_mappers.len());
-        for (j, mut mapper) in content_mappers.into_iter().enumerate() {
-            let (manifest, package_directory, diagnostic) =
-                resolve_content_mapper_manifest(host, &containing_file, &mapper.definition.package);
-            mapper.package_directory = package_directory;
-            if let Some(diagnostic) = diagnostic {
-                errors.push(set_content_mapper_diagnostic_location(
-                    diagnostic,
-                    content_mapper_source_file,
-                    get_content_mapper_syntax(
-                        content_mapper_source_file,
-                        Some(content_mapper_indices[j]),
-                        "package",
-                    ),
-                ));
+        let mut resolved_content_mapper_indices: Vec<usize> =
+            Vec::with_capacity(content_mappers.len());
+        for (mapper, index) in content_mappers.into_iter().zip(content_mapper_indices) {
+            if mapper.manifest.name.is_empty() {
+                // Manifest resolution failed.
                 continue;
-            }
-            mapper.manifest = manifest;
-            let has_explicit_output_extensions = content_mappers_of_raw
-                .slice_value
-                .as_ref()
-                .and_then(|values| values.get(content_mapper_indices[j]))
-                .and_then(CompilerOptionsValue::as_object)
-                .is_some_and(|raw_mapper| raw_mapper.contains_key("outputExtensions"));
-            if !has_explicit_output_extensions {
-                mapper
-                    .definition
-                    .output_extensions
-                    .clone_from(&mapper.manifest.default_output_extensions);
-                mapper.definition.output_extensions_present =
-                    mapper.manifest.default_output_extensions_present;
             }
             for source_extension in &mapper.definition.extensions {
                 let Some(output_extension) = get_content_mapper_output_extension(
@@ -2343,20 +2465,101 @@ fn parse_json_config_file_content_worker(
                             &[source_extension, output_extension],
                         ),
                         content_mapper_source_file,
-                        get_content_mapper_syntax(
-                            content_mapper_source_file,
-                            Some(content_mapper_indices[j]),
-                            "",
-                        ),
+                        get_content_mapper_syntax(content_mapper_source_file, Some(index), ""),
                     ));
                 }
             }
             resolved_content_mappers.push(mapper);
+            resolved_content_mapper_indices.push(index);
         }
         content_mappers = resolved_content_mappers;
+        content_mapper_indices = resolved_content_mapper_indices;
         content_mapper_extensions =
             content_mappers.iter().flat_map(|m| m.definition.extensions.iter().cloned()).collect();
     }
+    let mut extension_outputs: Vec<ExtensionOutput> = Vec::new();
+    for (j, mapper) in content_mappers.iter().enumerate() {
+        for extension in &mapper.definition.extensions {
+            let output = get_content_mapper_output_extension(
+                &mapper.definition.output_extensions,
+                extension,
+                !host.fs().use_case_sensitive_file_names(),
+            );
+            extension_outputs.push(ExtensionOutput {
+                extension: canonical_extension(extension),
+                output: canonical_extension(output.unwrap_or(extension)),
+                mapper: j,
+                mapped: output.is_some(),
+            });
+        }
+    }
+    for (i, extension) in extension_outputs.iter().enumerate() {
+        for other in &extension_outputs[i + 1..] {
+            if extension.mapper == other.mapper {
+                continue;
+            }
+            let (mut longer, mut shorter) = (extension, other);
+            if longer.extension.len() < shorter.extension.len() {
+                (longer, shorter) = (shorter, longer);
+            }
+            if !longer.extension.ends_with(&shorter.extension)
+                || content_mappers[longer.mapper].definition.include.is_none()
+                    && content_mappers[shorter.mapper].definition.include.is_none()
+            {
+                continue;
+            }
+            // A runtime rewrite cannot select an include filter. Compare resulting names:
+            // .part.vue -> .js and .vue -> .js remove different amounts of the source name.
+            let longer_stem =
+                longer.extension.strip_suffix(&shorter.extension).unwrap_or(&longer.extension);
+            if longer.output != format!("{longer_stem}{}", shorter.output) {
+                let message = if extension.mapped {
+                    &diagnostics::CONTENT_MAPPER_0_IS_ALSO_REGISTERED_FOR_THE_EXTENSION_1_BUT_HAS_A_CONFLICTING_OUTPUT_EXTENSIONS_MAPPING_EACH_REGISTRATION_FOR_THIS_EXTENSION_MUST_PRODUCE_THE_SAME_OUTPUT_FILE_NAME
+                } else {
+                    &diagnostics::CONTENT_MAPPER_0_IS_ALSO_REGISTERED_FOR_THE_EXTENSION_1_BUT_HAS_NO_OUTPUT_EXTENSIONS_MAPPING_EACH_REGISTRATION_FOR_THIS_EXTENSION_MUST_PRODUCE_THE_SAME_OUTPUT_FILE_NAME
+                };
+                let index = content_mapper_indices[extension.mapper];
+                let raw_mapper = raw_mapper_at(index);
+                let related_message = if extension.mapped
+                    && !raw_mapper.contains_key("outputExtensions")
+                {
+                    &diagnostics::THE_CONFLICTING_MAPPER_REGISTRATION_IS_DECLARED_HERE_ITS_OUTPUT_EXTENSIONS_SETTING_IS_INHERITED_FROM_THE_MAPPER_S_PACKAGE_JSON
+                } else {
+                    &diagnostics::THE_CONFLICTING_MAPPER_REGISTRATION_IS_DECLARED_HERE
+                };
+                let diagnostic = set_content_mapper_diagnostic_location(
+                    new_compiler_diagnostic(
+                        message,
+                        &[
+                            &content_mappers[extension.mapper].definition.package,
+                            &extension.extension,
+                        ],
+                    ),
+                    content_mapper_source_file,
+                    get_content_mapper_syntax(
+                        content_mapper_source_file,
+                        Some(content_mapper_indices[other.mapper]),
+                        "",
+                    ),
+                );
+                let diagnostic =
+                    diagnostic.add_related_info(set_content_mapper_diagnostic_location(
+                        new_compiler_diagnostic(related_message, &[]),
+                        content_mapper_source_file,
+                        get_content_mapper_syntax(content_mapper_source_file, Some(index), ""),
+                    ));
+                errors.push(diagnostic);
+            }
+        }
+    }
+
+    let content_mapper_extensions = tsrs_core::deduplicate(&content_mapper_extensions).into_owned();
+    let content_mappers: Arc<[Mapper]> = content_mappers.into();
+    let mapper_matcher = new_file_matcher(
+        Arc::clone(&content_mappers),
+        &base_path_for_file_names,
+        host.fs().use_case_sensitive_file_names(),
+    );
 
     let get_file_names = |base_path: &str,
                           errors: &mut Vec<P<Diagnostic>>|
@@ -2369,6 +2572,7 @@ fn parse_json_config_file_content_worker(
                 parsed_config_options,
                 host.fs(),
                 &content_mapper_extensions,
+                Some(&mapper_matcher),
             );
         if should_report_no_input_files(
             &file_names,
@@ -2465,7 +2669,7 @@ fn parse_json_config_file_content_worker(
             file_names,
             project_references_is_nil: project_references.is_none(),
             project_references: project_references.unwrap_or_default(),
-            content_mappers: content_mappers.into(),
+            content_mappers,
         },
         config_file: source_file,
         raw: parsed_config.raw,
@@ -2972,47 +3176,75 @@ fn handle_option_config_dir_template_substitution(
     );
 }
 
+// tsconfigparsing.go:1822
+// extensionSiblings computes keys of files that differ from file only by extension.
+pub struct ExtensionSiblings<'a> {
+    pub file: &'a str,
+    key: &'a str,
+    ext: &'static str,
+    // keyMapper is set when sibling keys cannot be derived from the file's key.
+    pub key_mapper: Option<&'a dyn Fn(&str) -> String>,
+}
+
+// tsconfigparsing.go:1831
+pub fn new_extension_siblings<'a>(
+    file: &'a str,
+    key: &'a str,
+    key_mapper: &'a dyn Fn(&str) -> String,
+) -> ExtensionSiblings<'a> {
+    let ext = tspath::try_get_extension_from_path(file);
+    if ext.is_empty() || tspath::is_encoded_dynamic_file_name(file) || !key.ends_with(ext) {
+        return ExtensionSiblings { file, key: "", ext: "", key_mapper: Some(key_mapper) };
+    }
+    ExtensionSiblings { file, key, ext, key_mapper: None }
+}
+
+impl ExtensionSiblings<'_> {
+    // tsconfigparsing.go:1839
+    pub fn sibling_key(&self, ext: &str) -> String {
+        if let Some(key_mapper) = self.key_mapper {
+            return key_mapper(&tspath::change_extension(self.file, ext));
+        }
+        tspath::replace_canonical_extension(self.key, self.ext, ext)
+    }
+}
+
+// tsconfigparsing.go:1847
 // hasFileWithHigherPriorityExtension determines whether a literal or wildcard file has already been included that has a higher extension priority.
-// file is the path to the file.
 // (`extensions` is getSupportedExtensions' result as string slices, built once per call of the caller.)
 fn has_file_with_higher_priority_extension(
-    file: &str,
+    siblings: &ExtensionSiblings<'_>,
     extensions: &[Vec<&str>],
     has_file: impl Fn(&str) -> bool,
 ) -> bool {
-    let mut extension_group: Vec<&str> = Vec::new();
-    extension_group.extend(
-        extensions.iter().filter(|group| tspath::file_extension_is_one_of(file, group)).flatten(),
-    );
-    if extension_group.is_empty() {
-        return false;
-    }
-    if let Some(result) = extension_group.into_iter().find_map(|ext| {
-        // d.ts files match with .ts extension and with case sensitive sorting the file order for same files with ts tsx and dts extension is
-        // d.ts, .ts, .tsx in that order so we need to handle tsx and dts of same same name case here and in remove files with same extensions
-        // So dont match .d.ts files with .ts extension
-        if tspath::file_extension_is(file, ext)
-            && (ext != tspath::EXTENSION_TS
-                || !tspath::file_extension_is(file, tspath::EXTENSION_DTS))
-        {
-            return Some(false);
+    let file = siblings.file;
+    for group in extensions {
+        if !tspath::file_extension_is_one_of(file, group) {
+            continue;
         }
-        if has_file(&tspath::change_extension(file, ext)) {
-            if ext == tspath::EXTENSION_DTS
-                && (tspath::file_extension_is(file, tspath::EXTENSION_JS)
-                    || tspath::file_extension_is(file, tspath::EXTENSION_JSX))
+        for &ext in group {
+            // d.ts files match with .ts extension and with case sensitive sorting the file order for same files with ts tsx and dts extension is
+            // d.ts, .ts, .tsx in that order so we need to handle tsx and dts of same same name case here and in remove files with same extensions
+            // So dont match .d.ts files with .ts extension
+            if tspath::file_extension_is(file, ext)
+                && (ext != tspath::EXTENSION_TS
+                    || !tspath::file_extension_is(file, tspath::EXTENSION_DTS))
             {
-                // LEGACY BEHAVIOR: An off-by-one bug somewhere in the extension priority system for wildcard module loading allowed declaration
-                // files to be loaded alongside their js(x) counterparts. We regard this as generally undesirable, but retain the behavior to
-                // prevent breakage.
-                return None;
+                return false;
             }
-            return Some(true);
+            if has_file(&siblings.sibling_key(ext)) {
+                if ext == tspath::EXTENSION_DTS
+                    && (tspath::file_extension_is(file, tspath::EXTENSION_JS)
+                        || tspath::file_extension_is(file, tspath::EXTENSION_JSX))
+                {
+                    // LEGACY BEHAVIOR: An off-by-one bug somewhere in the extension priority system for wildcard module loading allowed declaration
+                    // files to be loaded alongside their js(x) counterparts. We regard this as generally undesirable, but retain the behavior to
+                    // prevent breakage.
+                    continue;
+                }
+                return true;
+            }
         }
-
-        None
-    }) {
-        return result;
     }
     false
 }
@@ -3034,31 +3266,27 @@ fn declaration_output_of_mapped_file(file: &str, mapped_extensions: &[&str]) -> 
         .find_map(|ext| file.strip_suffix(ext).map(|name| format!("{name}.d{ext}.ts")))
 }
 
+// tsconfigparsing.go:1875
 // Removes files included via wildcard expansion with a lower extension priority that have already been included.
-// file is the path to the file.
 fn remove_wildcard_files_with_lower_priority_extension(
-    file: &str,
+    siblings: &ExtensionSiblings<'_>,
     wildcard_files: &mut OrderedMap<String, String>,
     shadowed_files: &mut OrderedMap<String, String>,
     extensions: &[Vec<&str>],
-    key_mapper: impl Fn(&str) -> String,
 ) {
-    let mut extension_group: Option<Vec<&str>> = None;
-    for group in extensions {
-        if tspath::file_extension_is_one_of(file, group) {
-            extension_group.get_or_insert_with(Vec::new).extend(group);
+    let file = siblings.file;
+    for group in extensions.iter().rev() {
+        if !tspath::file_extension_is_one_of(file, group) {
+            continue;
         }
-    }
-    let Some(extension_group) = extension_group else {
-        return;
-    };
-    for ext in extension_group.iter().rev() {
-        if tspath::file_extension_is(file, ext) {
-            return;
-        }
-        let lower_priority_path = key_mapper(&tspath::change_extension(file, ext));
-        if let Some(removed) = wildcard_files.shift_remove(&lower_priority_path) {
-            shadowed_files.insert(lower_priority_path, removed);
+        for &ext in group.iter().rev() {
+            if tspath::file_extension_is(file, ext) {
+                return;
+            }
+            let lower_priority_path = siblings.sibling_key(ext);
+            if let Some(removed) = wildcard_files.shift_remove(&lower_priority_path) {
+                shadowed_files.insert(lower_priority_path, removed);
+            }
         }
     }
 }
@@ -3076,6 +3304,7 @@ pub(crate) fn get_file_names_from_config_specs(
     options: Option<&CompilerOptions>,
     host: &dyn FS,
     extra_extensions: &[String],
+    mapper_matcher: Option<&FileMatcher>,
 ) -> (Vec<String>, usize, Vec<String>) {
     let base_path = tspath::normalize_path(base_path);
     let key_mappper =
@@ -3104,9 +3333,12 @@ pub(crate) fn get_file_names_from_config_specs(
         get_supported_extensions_with_json_if_resolve_json_module(options, &supported_extensions);
     // Literal files are always included verbatim. An "include" or "exclude" specification cannot
     // remove a literal file.
-    literal_file_map.extend(validated_files_spec.iter().map(|file_name| {
+    literal_file_map.extend(validated_files_spec.iter().filter_map(|file_name| {
         let file = tspath::get_normalized_absolute_path(file_name, &base_path);
-        (key_mappper(&file), file)
+        if filematcher::is_unclaimed(mapper_matcher, &file) {
+            return None;
+        }
+        Some((key_mappper(&file), file))
     }));
 
     let mut json_only_include_matchers: Option<Option<vfsmatch::SpecMatcher>> = None;
@@ -3127,11 +3359,16 @@ pub(crate) fn get_file_names_from_config_specs(
                 !tspath::ALL_SUPPORTED_EXTENSIONS_WITH_JSON.iter().any(|group| group.contains(ext))
             })
             .collect();
+        let read_directory = if options.is_some_and(|options| options.single_threaded.is_true()) {
+            vfsmatch::read_directory_single_threaded
+        } else {
+            vfsmatch::read_directory
+        };
         let files = tsrs_core::phases::time(
             options.is_some_and(CompilerOptions::diagnostics_enabled),
             "Config: include glob",
             || {
-                vfsmatch::read_directory(
+                read_directory(
                     host,
                     &base_path,
                     &base_path,
@@ -3143,6 +3380,9 @@ pub(crate) fn get_file_names_from_config_specs(
             },
         );
         for file in files {
+            if filematcher::is_unclaimed(mapper_matcher, &file) {
+                continue;
+            }
             if tspath::file_extension_is(&file, tspath::EXTENSION_JSON) {
                 let matchers = json_only_include_matchers.get_or_insert_with(|| {
                     let includes: Vec<String> = validated_include_specs
@@ -3173,16 +3413,13 @@ pub(crate) fn get_file_names_from_config_specs(
             // This handles cases where we may encounter both <file>.ts and
             // <file>.d.ts (or <file>.js if "allowJs" is enabled) in the same
             // directory when they are compilation outputs.
+            let key = key_mappper(&file);
+            let siblings = new_extension_siblings(&file, &key, &key_mappper);
             if has_file_with_higher_priority_extension(
-                &file,
+                &siblings,
                 &supported_extension_groups,
-                |file_name| {
-                    let canonical_file_name = key_mappper(file_name);
-                    literal_file_map.contains_key(&canonical_file_name)
-                        || wildcard_file_map.contains_key(&canonical_file_name)
-                },
+                |key| literal_file_map.contains_key(key) || wildcard_file_map.contains_key(key),
             ) {
-                let key = key_mappper(&file);
                 if !literal_file_map.contains_key(&key) {
                     extension_shadowed_file_map.insert(key, file);
                 }
@@ -3199,16 +3436,14 @@ pub(crate) fn get_file_names_from_config_specs(
             // "include" array. If there is a lower priority extension in the
             // same directory, we should remove it.
             remove_wildcard_files_with_lower_priority_extension(
-                &file,
+                &siblings,
                 &mut wildcard_file_map,
                 &mut extension_shadowed_file_map,
                 &supported_extension_groups,
-                key_mappper,
             );
             if let Some(output) = declaration_output_of_mapped_file(&file, &mapped_extensions) {
                 wildcard_file_map.shift_remove(&key_mappper(&output));
             }
-            let key = key_mappper(&file);
             if !literal_file_map.contains_key(&key) && !wildcard_file_map.contains_key(&key) {
                 wildcard_file_map.insert(key, file.clone());
             }

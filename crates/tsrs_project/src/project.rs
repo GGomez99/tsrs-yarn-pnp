@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tsrs_ast::Diagnostic;
@@ -42,6 +43,17 @@ pub(crate) const HR: &str = "-----------------------------------------------";
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub struct ID(pub String);
+
+// Handle identifies a project's lifetime across snapshot clones.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+pub struct Handle(pub u64);
+
+static NEXT_PROJECT_HANDLE: AtomicU64 = AtomicU64::new(0);
+
+// Go `Handle(nextProjectHandle.Add(1))`.
+pub fn next_project_handle() -> Handle {
+    Handle(NEXT_PROJECT_HANDLE.fetch_add(1, Ordering::SeqCst) + 1)
+}
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub struct ConfiguredProjectID(pub(crate) Path);
@@ -177,6 +189,7 @@ pub enum PendingReload {
 pub struct Project {
     pub kind: Kind,
     id: ID,
+    handle: Handle,
     pub(crate) current_directory: String,
     config_file_name: String,
     pub(crate) config_file_path: Path,
@@ -247,7 +260,7 @@ pub(crate) fn new_inferred_project(
     current_directory: &str,
     compiler_options: Option<P<CompilerOptions>>,
     root_file_names: Vec<String>,
-    project_references: Vec<ProjectReference>,
+    project_references: Option<Vec<ProjectReference>>,
     content_mappers: Vec<Mapper>,
     errors: Vec<P<Diagnostic>>,
     builder: &ProjectCollectionBuilder,
@@ -296,7 +309,7 @@ pub(crate) fn new_synthetic_project(
     current_directory: &str,
     compiler_options: P<CompilerOptions>,
     root_file_names: Vec<String>,
-    project_references: Vec<ProjectReference>,
+    project_references: Option<Vec<ProjectReference>>,
     content_mappers: Vec<Mapper>,
     errors: Vec<P<Diagnostic>>,
     builder: &ProjectCollectionBuilder,
@@ -323,17 +336,19 @@ pub(crate) fn new_synthetic_project(
 pub(crate) fn new_inferred_project_command_line(
     compiler_options: P<CompilerOptions>,
     root_file_names: Vec<String>,
-    project_references: Vec<ProjectReference>,
+    project_references: Option<Vec<ProjectReference>>,
     content_mappers: Vec<Mapper>,
     compare_paths_options: ComparePathsOptions,
     errors: Vec<P<Diagnostic>>,
 ) -> P<ParsedCommandLine> {
+    let project_references_is_nil = project_references.is_none();
     let mut command_line = tsoptions::new_parsed_command_line(
         compiler_options,
         root_file_names,
-        project_references,
+        project_references.unwrap_or_default(),
         compare_paths_options,
     );
+    command_line.parsed_config.project_references_is_nil = project_references_is_nil;
     command_line.parsed_config.content_mappers = content_mappers.into();
     command_line.errors = errors;
     P::new(command_line)
@@ -402,6 +417,7 @@ fn new_project(
     Project {
         kind,
         id,
+        handle: next_project_handle(),
         current_directory: current_directory.to_string(),
         config_file_name: String::new(),
         config_file_path: Path::default(),
@@ -474,6 +490,11 @@ impl Project {
 
     pub(crate) fn id_ref(&self) -> &ID {
         &self.id
+    }
+
+    // project.go:362
+    pub fn handle(&self) -> Handle {
+        self.handle
     }
 
     // project.go:338
@@ -725,7 +746,6 @@ impl Project {
             opts.create_checker_pool = Some(create_checker_pool);
             opts.create_module_resolver = Some(create_module_resolver);
             opts.regions = Some(Arc::default());
-            opts.reuse_synthetic_imports = true;
             new_program_result = new_program(opts);
         }
         let cleanup = cleanup_module_resolver.lock().unwrap().take();
@@ -865,6 +885,7 @@ impl Cloneable for Project {
         Project {
             kind: self.kind,
             id: self.id.clone(),
+            handle: self.handle,
             current_directory: self.current_directory.clone(),
             config_file_name: self.config_file_name.clone(),
             config_file_path: self.config_file_path.clone(),

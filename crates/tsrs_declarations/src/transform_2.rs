@@ -383,17 +383,25 @@ impl DeclarationTransformer {
         if ast::is_string_literal(input)
             && self.compiler_options.rewrite_relative_import_extensions.is_true()
         {
-            let rewrites = self.host.content_mapper_extension_rewrites();
+            let all_rewrites = self.host.content_mapper_extension_rewrites();
             let use_case_sensitive_file_names = self.host.use_case_sensitive_file_names();
+            let host = self.host;
+            let rewrites = tsrs_tsoptions::filematcher::rewrites_for_import(
+                &all_rewrites,
+                self.state.current_source_file.get().unwrap().file_name(),
+                input.text(),
+                Some(&|file_name: &str| host.content_mapper_extension_for_file_name(file_name)),
+                use_case_sensitive_file_names,
+            );
             if !tspath::should_rewrite_extension(
                 input.text(),
-                &rewrites,
+                rewrites,
                 use_case_sensitive_file_names,
             ) {
                 return Some(input);
             }
             let (rewritten, changed) =
-                tspath::rewrite_extension(input.text(), &rewrites, use_case_sensitive_file_names);
+                tspath::rewrite_extension(input.text(), rewrites, use_case_sensitive_file_names);
             if changed {
                 let result = self.factory().new_string_literal(
                     alloc_str(&rewritten),
@@ -580,11 +588,17 @@ impl DeclarationTransformer {
             if let Some(res) = res
                 && res.kind() != Kind::ImportDeclaration
             {
-                // Go: `res := res.Clone(tx.Factory()); res.Kind = ast.KindImportDeclaration`
-                return Some(ast::clone_as_import_declaration(
-                    res,
-                    self.factory().as_node_factory(),
-                ));
+                let decl = res.as_import_declaration();
+                let replacement = self.factory().new_import_declaration(
+                    decl.modifiers(),
+                    decl.import_clause(),
+                    decl.module_specifier(),
+                    decl.attributes(),
+                );
+                replacement.set_flags(res.flags());
+                replacement.set_loc(res.loc());
+                self.emit_context().set_original(replacement, res);
+                return Some(replacement);
             }
             return res;
         }

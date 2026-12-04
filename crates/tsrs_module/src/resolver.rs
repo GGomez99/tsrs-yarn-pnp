@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 use tsrs_ast::Diagnostic;
 use tsrs_core::PathSubstitutions;
@@ -13,8 +14,8 @@ use tsrs_diagnostics::Message;
 
 use crate::cache::{
     ModuleResolutionCache, ModuleResolutionCacheKey, ParsedPatternsCache, ResolutionData,
-    TypeRefDirectiveResolutionCache, TypeRefDirectiveResolutionCacheKey, get_redirect_config_name,
-    new_resolution_data,
+    SharedModuleResolutionCache, TypeRefDirectiveResolutionCache,
+    TypeRefDirectiveResolutionCacheKey, get_redirect_config_name, new_resolution_data,
 };
 use crate::packagejson::{
     self, InfoCache, InfoCacheEntry, InfoCacheEntryExt, JSONValueType, PackageJson,
@@ -130,7 +131,8 @@ fn resolution_candidate_from_normalized(path: &str) -> ResolutionCandidate {
 
 // resolver.go:77 `resolutionCandidateFromDirectoryPath` and resolver.go:113 `resolutionCandidateFromEncodedPaths`.
 // The candidate is normalized, so a relative name such as `../../node_modules/foo/index.d.ts` does not keep `..`
-// segments. The dts faking host relies on it.
+// segments. The dts faking host relies on it. As in Go, a name whose file and directory encodings are equal is
+// resolved once (Go's `ResolveFile` and `ResolveDirectory` give the same text).
 fn resolution_candidate_from_directory_path(directory: &str, path: &str) -> ResolutionCandidate {
     // Go `ResolveFile` and `ResolveDirectory` keep the root separator, as in `resolve_path_for_module`: the name `C:`
     // gives `C:/`, not `C:`, whose file probe `C:.d.ts` is not an absolute path.
@@ -293,6 +295,10 @@ struct ResolutionState<'r> {
     candidate_ending_is_from_config: bool,
     resolved_package_directory: bool,
     diagnostics: Vec<P<Diagnostic>>,
+    // Set when the result depended on the program's config file or output directories (an `exports` or `imports`
+    // target outside node_modules, which outDir can map back to the sources), which `module_resolution_inputs_key`
+    // leaves out: such a resolution is not shared with other programs.
+    read_project_layout: bool,
 }
 
 fn new_resolution_state<'r>(
@@ -324,6 +330,7 @@ fn new_resolution_state<'r>(
         candidate_ending_is_from_config: false,
         resolved_package_directory: false,
         diagnostics: Vec::new(),
+        read_project_layout: false,
     };
 
     if is_type_reference_directive {
@@ -379,6 +386,8 @@ pub struct DefaultResolver<'h> {
     host: &'h dyn ResolutionHost,
     // reportDiagnostic: DiagnosticReporter
     pub module_resolution_cache: ModuleResolutionCache,
+    // Consulted after `module_resolution_cache` misses, and given a copy of each new resolution.
+    shared_module_resolution_cache: Option<Arc<SharedModuleResolutionCache>>,
     pub type_ref_directive_resolution_cache: TypeRefDirectiveResolutionCache,
 
     // Cached representations for `core.CompilerOptions.paths`, keyed by the
@@ -397,6 +406,8 @@ pub struct ResolverOptions<'h> {
     pub project_name: String,
     pub extra_extensions: Vec<String>,
     pub package_json_cache: Option<P<InfoCache>>,
+    /// Resolutions shared with other programs whose `module_resolution_inputs_key` matches.
+    pub shared_module_resolution_cache: Option<Arc<SharedModuleResolutionCache>>,
 }
 
 impl<'h> ResolverOptions<'h> {
@@ -411,13 +422,17 @@ impl<'h> ResolverOptions<'h> {
             project_name: String::new(),
             extra_extensions: Vec::new(),
             package_json_cache: None,
+            shared_module_resolution_cache: None,
         }
     }
 }
 
 pub fn new_resolver(opts: ResolverOptions<'_>) -> DefaultResolver<'_> {
     let host = opts.host;
-    DefaultResolver::new_from_resolution_data(new_resolution_data(opts), host)
+    let shared_module_resolution_cache = opts.shared_module_resolution_cache.clone();
+    let mut resolver = DefaultResolver::new_from_resolution_data(new_resolution_data(opts), host);
+    resolver.shared_module_resolution_cache = shared_module_resolution_cache;
+    resolver
 }
 
 impl<'h> DefaultResolver<'h> {
@@ -430,6 +445,7 @@ impl<'h> DefaultResolver<'h> {
             resolution_data: d,
             host,
             module_resolution_cache: ModuleResolutionCache::default(),
+            shared_module_resolution_cache: None,
             type_ref_directive_resolution_cache: TypeRefDirectiveResolutionCache::default(),
             parsed_patterns_for_paths: ParsedPatternsCache::default(),
             conditions_cache: SyncMap::default(),
@@ -623,6 +639,17 @@ impl DefaultResolver<'_> {
         {
             return (cached, Vec::new());
         }
+        if trace_builder.is_none()
+            && let Some(shared) = &self.shared_module_resolution_cache
+            && let Some(cached) = shared.get_parts(
+                containing_directory,
+                module_name,
+                resolution_mode,
+                crate::cache::redirect_config_name(redirected_reference),
+            )
+        {
+            return (cached, Vec::new());
+        }
         let cache_key = ModuleResolutionCacheKey {
             containing_directory: containing_directory.to_string(),
             module_name: module_name.to_string(),
@@ -653,6 +680,7 @@ impl DefaultResolver<'_> {
         }
 
         let result: ResolvedModule;
+        let read_project_layout;
         match module_resolution {
             ModuleResolutionKind::NODE16
             | ModuleResolutionKind::NODE_NEXT
@@ -669,6 +697,7 @@ impl DefaultResolver<'_> {
                 );
                 result = state.resolve_node_like();
                 trace_builder = state.tracer.take();
+                read_project_layout = state.read_project_layout;
             }
             _ => panic!("Unexpected moduleResolution: {}", module_resolution.value()),
         }
@@ -697,6 +726,9 @@ impl DefaultResolver<'_> {
             result,
             &mut trace_builder,
         ));
+        if !read_project_layout && let Some(shared) = &self.shared_module_resolution_cache {
+            shared.store(cache_key.clone(), &final_result);
+        }
         self.module_resolution_cache.set(cache_key, final_result);
 
         (final_result, get_traces(trace_builder))
@@ -722,6 +754,20 @@ impl DefaultResolver<'_> {
             self,
             None,
         );
+        if tspath::is_external_module_name_relative(module_name) {
+            // Go `containingDirectory.ResolveDirectory(moduleName)` (`rooted_path.go:784`).
+            let package_directory = tspath::ensure_rooted_path_root_separator(
+                tspath::get_normalized_absolute_path(module_name, &containing_directory),
+            );
+            if self.host.fs().directory_exists(&package_directory) {
+                let (original_path, resolved_path) =
+                    state.get_original_and_resolved_file_name(&package_directory);
+                return Some(P::new(state.create_resolved_module_handling_symlink(Some(
+                    Resolved { path: resolved_path, original_path, ..Default::default() },
+                ))));
+            }
+            return None;
+        }
         state.resolve_package_directory_only = true;
         let result =
             state.load_module_from_nearest_node_modules_directory(false /*typesScopeOnly*/);
@@ -900,6 +946,7 @@ impl<'r> ResolutionState<'r> {
             candidate_ending_is_from_config: false,
             resolved_package_directory: false,
             diagnostics: Vec::new(),
+            read_project_layout: false,
         }
     }
 
@@ -1683,11 +1730,14 @@ impl<'r> ResolutionState<'r> {
             return continue_searching();
         }
         let compiler_options = self.compiler_options.get();
+        let may_map_outputs = !self.is_config_lookup && !final_path.contains("/node_modules/");
+        // Whether the target maps back to a source depends on the program's output directories and config file,
+        // with or without them, so the resolution is not shared with other programs.
+        self.read_project_layout |= may_map_outputs;
         // Replace any references to outputs for files in the program with the input files to support package self-names used with outDir
-        if !self.is_config_lookup
+        if may_map_outputs
             && (!compiler_options.declaration_dir.is_empty()
                 || !compiler_options.out_dir.is_empty())
-            && !final_path.contains("/node_modules/")
             && (compiler_options.config_file_path.is_empty()
                 || tspath::contains_path(
                     &tspath::get_directory_path(package_path),
@@ -2364,7 +2414,7 @@ impl<'r> ResolutionState<'r> {
                 // A path mapping may have an extension
                 let extension_from_subst = tspath::try_get_extension_from_path(subst);
                 if !extension_from_subst.is_empty()
-                    && let Some(path) = self.try_file(&candidate)
+                    && let Some(path) = self.try_file(&candidate, extension_from_subst)
                 {
                     return Some(Resolved {
                         path,
@@ -2814,7 +2864,9 @@ impl<'r> ResolutionState<'r> {
                 continue_searching()
             }
             _ => {
-                if self.resolver.extra_extensions.iter().any(|e| e == original_extension) {
+                let is_extra_extension =
+                    self.resolver.extra_extensions.iter().any(|e| e == original_extension);
+                if is_extra_extension {
                     // A fully specified import of an extraExtension resolves directly to the file.
                     let mut resolved = self.try_extension(original_extension, extensionless, false);
                     if let Some(r) = resolved.as_mut() {
@@ -2827,6 +2879,10 @@ impl<'r> ResolutionState<'r> {
                         "{extensionless}{original_extension}"
                     ))
                 {
+                    // Overlapping registrations can emit declaration names using different extensions.
+                    // tsrs: Go's first name, `fileName.RemoveExtension(originalExtension)`, is `extensionless`, and a
+                    // shorter extension can only come from registered extensions, so the loop runs only when there are
+                    // any; a lookup without content mappers does the single lookup it did before.
                     let resolved = self.try_extension(
                         &format!(".d{original_extension}.ts"),
                         extensionless,
@@ -2834,6 +2890,32 @@ impl<'r> ResolutionState<'r> {
                     );
                     if !resolved.should_continue_searching() {
                         return resolved;
+                    }
+                    let resolver = self.resolver;
+                    if !resolver.extra_extensions.is_empty() {
+                        let file_name = format!("{extensionless}{original_extension}");
+                        let extra_extensions: Vec<&str> =
+                            resolver.extra_extensions.iter().map(String::as_str).collect();
+                        let mut extension = tspath::get_longest_extension_from_path(
+                            &original_extension[1..],
+                            &extra_extensions,
+                            false,
+                        );
+                        while !extension.is_empty() {
+                            let resolved = self.try_extension(
+                                &format!(".d{extension}.ts"),
+                                tspath::remove_extension(&file_name, &extension),
+                                false,
+                            );
+                            if !resolved.should_continue_searching() {
+                                return resolved;
+                            }
+                            extension = tspath::get_longest_extension_from_path(
+                                &extension[1..],
+                                &extra_extensions,
+                                false,
+                            );
+                        }
                     }
                 }
                 continue_searching()
@@ -2850,7 +2932,7 @@ impl<'r> ResolutionState<'r> {
         let path = with_path_buffer(PathBuffer::Extension, |file_name| {
             file_name.push_str(extensionless);
             file_name.push_str(extension);
-            self.try_file(file_name)
+            self.try_file(file_name, extension)
         });
         if let Some(path) = path {
             return Some(Resolved {
@@ -2865,7 +2947,9 @@ impl<'r> ResolutionState<'r> {
     }
 
     // Go returns `(fileName, ok)`; the name is only used when `ok`.
-    fn try_file(&mut self, file_name: &str) -> Option<String> {
+    // tsrs: Go picks the extension before the moduleSuffixes check; only the suffix lookup reads it, so it is picked
+    // after the check, keeping the common lookup free of the extension scan.
+    fn try_file(&mut self, file_name: &str, extension: &str) -> Option<String> {
         let compiler_options = self.compiler_options.get();
         let module_suffixes: &[String] = compiler_options.module_suffixes.as_deref().unwrap_or(&[]);
         if module_suffixes.is_empty() {
@@ -2875,7 +2959,12 @@ impl<'r> ResolutionState<'r> {
             return None;
         }
 
-        let ext = tspath::try_get_extension_from_path(file_name);
+        let is_extra_extension = self.resolver.extra_extensions.iter().any(|e| e == extension);
+        let ext = if is_extra_extension {
+            extension
+        } else {
+            tspath::try_get_extension_from_path(file_name)
+        };
         let file_name_no_extension = tspath::remove_extension(file_name, ext);
         with_path_buffer(PathBuffer::Suffix, |path| {
             if let Some(result) = module_suffixes.iter().find_map(|suffix| {
@@ -3077,7 +3166,9 @@ impl<'r> ResolutionState<'r> {
             || extensions.intersects(Extensions::Declaration)
                 && tspath::is_declaration_file_name(candidate)
         {
-            if let Some(path) = self.try_file(candidate) {
+            if let Some(path) =
+                self.try_file(candidate, tspath::try_get_extension_from_path(candidate))
+            {
                 let extension = tspath::try_extract_ts_extension(&path);
                 // resolvedUsingTsExtension should be true when the pattern ends with * and the
                 // candidate file ends in a TS extension. This means the * matched a TS extension
@@ -3100,7 +3191,7 @@ impl<'r> ResolutionState<'r> {
         if self.is_config_lookup
             && extensions.intersects(Extensions::Json)
             && tspath::file_extension_is(candidate, tspath::EXTENSION_JSON)
-            && let Some(path) = self.try_file(candidate)
+            && let Some(path) = self.try_file(candidate, tspath::EXTENSION_JSON)
         {
             return Some(Resolved {
                 path,

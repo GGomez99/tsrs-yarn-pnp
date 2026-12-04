@@ -20,17 +20,18 @@ impl Checker {
         name: &str,
         skip_object_function_property_augment: bool,
     ) -> Option<P<Symbol>> {
-        if self.lazy_prop_cache {
-            return self.get_union_or_intersection_property_lazy_cache(
-                t,
-                name,
-                skip_object_function_property_augment,
-            );
+        let d = t.as_union_or_intersection_type();
+        if let Some(prop) =
+            d.property_cache(skip_object_function_property_augment).and_then(|c| c.lookup(name))
+        {
+            return Some(prop);
         }
-        let cache = t
-            .as_union_or_intersection_type()
-            .property_cache_for_write(skip_object_function_property_augment);
-        if let Some(prop) = cache.lookup(name) {
+        // Complete non-augmented properties are also valid for augmented lookup. Share the entry instead of
+        // retaining it in both tables.
+        if !skip_object_function_property_augment
+            && let Some(prop) = d.property_cache(true).and_then(|c| c.lookup(name))
+            && !prop.check_flags().intersects(CheckFlags::Partial)
+        {
             return Some(prop);
         }
         let prop = self.create_union_or_intersection_property(
@@ -40,60 +41,9 @@ impl Checker {
         );
         if let Some(prop) = prop {
             // The caches are only looked up by name, so the key can be the property's own name when it is the same
-            // text (it is for every property this creates), and both caches can share one copy otherwise.
-            let key = if prop.name() == name { prop.name() } else { alloc_str(name) };
-            cache.set(key, prop);
-            // Propagate an entry from the non-augmented cache to the augmented cache unless the property is partial.
-            if skip_object_function_property_augment
-                && !prop.check_flags().intersects(CheckFlags::Partial)
-            {
-                let augmented_cache =
-                    t.as_union_or_intersection_type().property_cache_for_write(false);
-                if augmented_cache.lookup(name).is_none() {
-                    augmented_cache.set(key, prop);
-                }
-            }
-        }
-        prop
-    }
-
-    // notes/mem-lazy.md L6: the same lookups without allocating a cache before there is something to store, and
-    // without copying non-partial entries of the non-augmented cache into the augmented one: an augmented lookup
-    // that misses reads them from the non-augmented cache, which is what the copy would have given it.
-    #[cfg_attr(feature = "site-counts", track_caller)]
-    fn get_union_or_intersection_property_lazy_cache(
-        &mut self,
-        t: P<Type>,
-        name: &str,
-        skip_object_function_property_augment: bool,
-    ) -> Option<P<Symbol>> {
-        let d = t.as_union_or_intersection_type();
-        if let Some(prop) =
-            d.property_cache(skip_object_function_property_augment).and_then(|c| c.lookup(name))
-        {
-            return Some(prop);
-        }
-        if !skip_object_function_property_augment
-            && let Some(prop) = d.property_cache(true).and_then(|c| c.lookup(name))
-            && !prop.check_flags().intersects(CheckFlags::Partial)
-        {
-            self.lazy_member_stats.prop_cache_shared_hits += 1;
-            return Some(prop);
-        }
-        let prop = self.create_union_or_intersection_property(
-            t,
-            name,
-            skip_object_function_property_augment,
-        );
-        if let Some(prop) = prop {
+            // text (it is for every property this creates).
             let key = if prop.name() == name { prop.name() } else { alloc_str(name) };
             d.property_cache_for_write(skip_object_function_property_augment).set(key, prop);
-            if skip_object_function_property_augment
-                && !prop.check_flags().intersects(CheckFlags::Partial)
-                && d.property_cache(false).is_none_or(|c| c.lookup(name).is_none())
-            {
-                self.lazy_member_stats.prop_cache_copies_avoided += 1;
-            }
         }
         prop
     }
@@ -424,7 +374,7 @@ impl Checker {
 }
 
 /// The occurrence count of each property name over a list of property lists, in first-occurrence order (Go's
-/// `collections.OrderedMap[string, int]` in `somePropertyReducesToNever`).
+/// `temporaryPropertyCounts` in `somePropertyReducesToNever`).
 #[derive(Default)]
 pub struct NameCounts {
     pub lists: Vec<&'static [P<Symbol>]>,
@@ -441,7 +391,22 @@ impl NameCounts {
         self.table.clear();
         self.table.resize(size, 0);
         let mask = size - 1;
-        for &list in &self.lists {
+        let Some((&first, rest)) = self.lists.split_first() else {
+            return;
+        };
+        // Property names are unique within each constituent, so the first
+        // constituent's names can be added without looking them up.
+        for prop in first {
+            let name = prop.name();
+            let hash = HashedName::new(name).hash();
+            let mut i = hash as usize & mask;
+            while self.table[i] != 0 {
+                i = (i + 1) & mask;
+            }
+            self.entries.push((name, hash, 1));
+            self.table[i] = self.entries.len() as u32;
+        }
+        for &list in rest {
             for prop in list {
                 let name = prop.name();
                 let hash = HashedName::new(name).hash();
@@ -769,28 +734,28 @@ impl Checker {
         let types = t.types();
         let skipped = if self.lazy_members {
             types.iter().position(|&t| {
-                if t.object_flags_lazy() & (ObjectFlags::Mapped | ObjectFlags::MembersResolved)
+                // Mapped types with an `as` clause are not given lazy tables and are resolved
+                // in full on lookup; skipping them only reorders resolution (issue #649).
+                t.object_flags_lazy() & (ObjectFlags::Mapped | ObjectFlags::MembersResolved)
                     == ObjectFlags::Mapped
-                {
-                    // Mapped types with an `as` clause are not given lazy tables and are resolved
-                    // in full on lookup; skipping them only reorders resolution (issue #649).
-                    let mapped_type = t.as_mapped_type().target.get().unwrap_or(t);
-                    self.get_name_type_from_mapped_type(mapped_type).is_none()
-                } else {
-                    may_have_lazy_members(t) && t.flags().intersects(TypeFlags::Object)
-                }
+                    && {
+                        let mapped_type = t.as_mapped_type().target.get().unwrap_or(t);
+                        self.get_name_type_from_mapped_type(mapped_type).is_none()
+                    }
             })
         } else {
             None
         };
-        // tsrs: the counts are kept in a pooled `NameCounts` (Go's ordered map, without its per-name allocation and
-        // hashing); every constituent's property list is fetched first, in order, as before.
+        // tsrs: the counts are kept in a pooled `NameCounts` (Go's `temporaryPropertyCounts`, indexed by open
+        // addressing instead of a map); every constituent's property list is fetched first, in order, as before.
+        // When the first constituent is skipped, the first list counted is the next one's, whose names are just
+        // as unique.
         let mut counts = self.name_counts_pool.pop().unwrap_or_default();
         counts.lists.clear();
         let mut total = 0;
         for (i, &t) in types.iter().enumerate() {
             if Some(i) != skipped {
-                let props = self.get_properties_of_type(t);
+                let props = self.get_layout_properties_of_type(t);
                 total += props.len();
                 counts.lists.push(props);
             }
@@ -1167,61 +1132,18 @@ impl Checker {
     }
 
     // checker.go:22445
-    pub(crate) fn get_named_members(
-        &mut self,
-        members: Option<P<SymbolTable>>,
-        container: Option<P<Symbol>>,
-    ) -> Vec<P<Symbol>> {
+    pub(crate) fn get_named_members(&mut self, members: Option<P<SymbolTable>>) -> Vec<P<Symbol>> {
         let Some(members) = members.filter(|m| !m.is_empty()) else {
             return Vec::new();
         };
-        // For classes and interfaces, we store explicitly declared members ahead of inherited members. This ensures we process
-        // explicitly declared members first in type relations, which is beneficial because explicitly declared members are more
-        // likely to contain discriminating differences. See for example https://github.com/microsoft/TypeScript/tsc/issues/1968.
         let n = members.len();
         let mut result: Vec<P<Symbol>> = Vec::with_capacity(n);
-        let mut contained_count = 0;
-        let is_class_or_interface_container = container
-            .is_some_and(|c| c.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface));
-        if is_class_or_interface_container {
-            let container = container.unwrap();
-            result.extend((0..n).filter_map(|i| {
-                let (id, symbol) = members.entry(i);
-                if self.is_named_member(symbol, id)
-                    && Self::is_declaration_contained_by(symbol, container)
-                {
-                    Some(symbol)
-                } else {
-                    None
-                }
-            }));
-            contained_count = result.len();
-        }
         result.extend((0..n).filter_map(|i| {
             let (id, symbol) = members.entry(i);
-            if self.is_named_member(symbol, id)
-                && (!is_class_or_interface_container
-                    || !Self::is_declaration_contained_by(symbol, container.unwrap()))
-            {
-                Some(symbol)
-            } else {
-                None
-            }
+            self.is_named_member(symbol, id).then_some(symbol)
         }));
-        let (contained, rest) = result.split_at_mut(contained_count);
-        self.sort_symbols(contained);
-        self.sort_symbols(rest);
+        self.sort_symbols(&mut result);
         result
-    }
-
-    // checker.go:22472
-    pub(crate) fn is_declaration_contained_by(symbol: P<Symbol>, container: P<Symbol>) -> bool {
-        if let Some(declaration) = symbol.value_declaration()
-            && container.declarations().iter().any(|d| declaration.loc().contained_by(d.loc()))
-        {
-            return true;
-        }
-        false
     }
 
     // checker.go:22483
@@ -1344,24 +1266,23 @@ impl Checker {
             return self.error_type;
         }
         let index = self.find_active_mapper(m);
-        // A mapper that was not active gets a cleared cache, and nothing is stored in it for this call (the result is
-        // stored only when the mapper was already active), so its lookup can only miss: no key is built for it.
-        let key = if let Some(index) = index {
-            let key = active_mapper_cache_key(t, alias);
-            if let Some(cached_type) = self.active_type_mappers_caches[index].get(&key) {
-                crate::sitecount::hit("active mapper cache (instantiateTypeWithAlias)", "hit");
-                return cached_type;
+        let mut key = CacheHashKey::default();
+        match index {
+            None => {
+                // A newly pushed mapper has an empty cache, and the result is not cached below.
+                self.push_active_mapper(m);
+                debug_assert!(
+                    self.active_type_mappers_caches[self.active_mappers.len() - 1].is_empty()
+                );
             }
-            Some(key)
-        } else {
-            self.push_active_mapper(m);
-            debug_assert!(
-                self.active_type_mappers_caches
-                    .last()
-                    .is_some_and(super::packedmap::PackedMap::is_empty)
-            );
-            None
-        };
+            Some(index) => {
+                key = get_active_mapper_cache_key(t, alias);
+                if let Some(cached_type) = self.active_type_mappers_caches[index].get(&key) {
+                    crate::sitecount::hit("active mapper cache (instantiateTypeWithAlias)", "hit");
+                    return cached_type;
+                }
+            }
+        }
         crate::sitecount::hit(
             "active mapper cache (instantiateTypeWithAlias)",
             if index.is_none() { "miss (new mapper)" } else { "miss (active mapper)" },
@@ -1371,10 +1292,10 @@ impl Checker {
         crate::sitecount::hit("instantiation", type_kind_label(t.flags(), t.object_flags()));
         self.instantiation_stack.push(t);
         let result = self.instantiate_type_worker(t, m, alias);
-        match key {
+        match index {
             None => self.pop_active_mapper(),
-            Some(key) => {
-                self.active_type_mappers_caches[index.unwrap()].insert(key, result);
+            Some(index) => {
+                self.active_type_mappers_caches[index].insert(key, result);
             }
         }
         self.instantiation_stack.pop();
@@ -1382,33 +1303,25 @@ impl Checker {
     }
 }
 
-/// The high word of an active mapper cache key without an alias (any constant; see `active_mapper_cache_key`).
-const ACTIVE_MAPPER_TYPE_KEY: u64 = 0x7f4a_7c15_9e37_79b9;
-
-/// The key of `t` (instantiated with `alias`) in an active mapper's cache (Go `instantiateTypeWithAlias`).
-///
-/// Go hashes `write_type` + `write_alias` with xxh3-128 and only compares keys for equality, and these caches are
-/// private to this function. Without an alias the key is the type id itself, spread by an odd multiplier (a
-/// bijection, so two ids never share a key) under a fixed high word; an xxh3 key of an aliased instantiation
-/// matches one of these with the same 2^-128 odds as two xxh3 keys match each other.
+// Without an alias the key is just the type ID, which avoids hashing. Hashed keys have
+// a nonzero high half with overwhelming probability, so the two kinds do not collide.
+// checker.go:22808
 #[inline]
-fn active_mapper_cache_key(t: P<Type>, alias: Option<P<TypeAlias>>) -> CacheHashKey {
+fn get_active_mapper_cache_key(t: P<Type>, alias: Option<P<TypeAlias>>) -> CacheHashKey {
     if alias.is_none() {
-        CacheHashKey {
-            hi: ACTIVE_MAPPER_TYPE_KEY,
-            lo: u64::from(t.id.0).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        }
-    } else {
-        let mut b = KeyBuilder::default();
-        b.write_type(t);
-        b.write_alias(alias);
-        b.hash()
+        // Go's `clearableMap.slot` spreads the id; `PackedMap` hashes the low word as it is, so the id is spread here,
+        // by an odd multiplier (a bijection: two ids still never share a key).
+        return CacheHashKey { hi: 0, lo: u64::from(t.id.0).wrapping_mul(0x9e37_79b9_7f4a_7c15) };
     }
+    let mut b = KeyBuilder::default();
+    b.write_type(t);
+    b.write_alias(alias);
+    b.hash()
 }
 
 impl Checker {
     /// `T[keyof T & K]` with `T` a tuple of required elements and `K` a literal: the element type, without building
-    /// `keyof <tuple>` and intersecting it (tsgo-opt). Fast preset only (`lazy_tuples`): the skipped instantiations
+    /// `keyof <tuple>` and intersecting it (tsgo-opt). Fast preset only (`lazy_members`): the skipped instantiations
     /// would lower the instantiation counter the default mode keeps equal to Go's.
     fn try_fast_tuple_keyof_indexed_access(
         &mut self,
@@ -1480,24 +1393,26 @@ impl Checker {
 
     // checker.go:22571
     fn push_active_mapper(&mut self, mapper: P<TypeMapper>) {
+        // The cap may contain an empty cache from popActiveMapper; reuse it (here: the caches past `active_mappers`).
+        if self.active_mappers.len() == self.active_type_mappers_caches.len() {
+            self.active_type_mappers_caches.push(PackedMap::default());
+        }
         self.active_mappers.push(mapper);
-        // Go reuses a cleared map left in the slice capacity by popActiveMapper (here: a pool of cleared maps).
-        let cache = self.free_type_mapper_caches.pop().unwrap_or_default();
-        self.active_type_mappers_caches.push(cache);
     }
 
     // checker.go:22586
     fn pop_active_mapper(&mut self) {
         self.active_mappers.pop();
-        // Go clears the map and leaves it in the list for later reuse.
-        let mut cache = self.active_type_mappers_caches.pop().unwrap();
+        // Clear the cache, but leave it in the list for later reuse.
+        let cache = &mut self.active_type_mappers_caches[self.active_mappers.len()];
+        // Go's caches are `clearableMap`s, which clear in constant time by starting a new generation. A `PackedMap`
+        // clears an empty table in constant time and otherwise rewrites a control byte per bucket, so a table one large
+        // instantiation grew is dropped instead of cleared (notes/cpu-checker.md).
         if cache.capacity() > 64 && cache.capacity() > 4 * cache.len() {
-            // A table one large instantiation grew is not worth clearing (clearing touches every bucket).
-            cache = PackedMap::default();
+            *cache = PackedMap::default();
         } else {
             cache.clear();
         }
-        self.free_type_mapper_caches.push(cache);
     }
 
     // checker.go:22596
@@ -1507,7 +1422,7 @@ impl Checker {
 
     // checker.go:22600
     pub(crate) fn clear_active_mapper_caches(&mut self) {
-        for cache in &mut self.active_type_mappers_caches {
+        for cache in &mut self.active_type_mappers_caches[..self.active_mappers.len()] {
             cache.clear();
         }
     }
@@ -1675,7 +1590,7 @@ impl Checker {
             let alias = AliasArg::given_or_pending(alias, pending.as_ref());
             let d = t.as_indexed_access_type();
             let object_type = self.instantiate_type(d.object_type().unwrap(), Some(m));
-            if self.lazy_tuples
+            if self.lazy_members
                 && let Some(fast) = self.try_fast_tuple_keyof_indexed_access(t, object_type, m)
             {
                 crate::sitecount::hit("tuple literal index", "keyof T & K");

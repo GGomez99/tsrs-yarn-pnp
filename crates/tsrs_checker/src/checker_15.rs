@@ -976,7 +976,7 @@ impl Checker {
             && t.object_flags_lazy() & (ObjectFlags::MembersResolved | ObjectFlags::Mapped)
                 == ObjectFlags::MembersResolved
             && !is_tuple_type(t)
-            && t.as_structured_type().members().is_none_or(|m| m.lookup_hashed(key).is_none())
+            && peek_member_hashed(t, key) == Some(None)
             && self.index_infos_of_structured_type(t).is_empty()
             && !self.may_be_augment_member(key)
     }
@@ -1241,7 +1241,7 @@ impl Checker {
             }));
             let mut discriminant_members = Vec::new();
             discriminant_members.extend(
-                self.get_properties_of_type(contextual_type).iter().copied().filter(|&s| {
+                self.get_layout_properties_of_type(contextual_type).iter().copied().filter(|&s| {
                     let node_members = node.symbol().unwrap().members();
                     s.flags().intersects(SymbolFlags::Optional)
                         && node_members.is_none_or(|m| m.lookup(s.name()).is_none())
@@ -1763,13 +1763,11 @@ impl Checker {
         }
         // We do a quick check for a "bind" property before performing the more expensive subtype
         // check. This gives us a quicker out in the common case where an object type is not a function.
-        !self.signatures_of_structured_type(t, SignatureKind::Call).is_empty()
-            || !self.signatures_of_structured_type(t, SignatureKind::Construct).is_empty()
-            || {
-                let global_function_type = self.global_function_type;
-                self.get_member_of_structured_type(t, "bind").is_some()
-                    && self.is_type_subtype_of(t, global_function_type)
-            }
+        let resolved = self.resolve_structured_type_members(t);
+        !resolved.signatures().is_empty() || {
+            let global_function_type = self.global_function_type;
+            self.get_member(t, "bind").is_some() && self.is_type_subtype_of(t, global_function_type)
+        }
     }
 
     // checker.go:31639
@@ -2245,7 +2243,7 @@ impl Checker {
         // parameter type 'T extends string | undefined' with a contextual type 'string', we substitute
         // 'string | undefined' to give control flow analysis the opportunity to narrow to type 'string'.
         let substitute_constraints = !check_mode.intersects(CheckMode::Inferential)
-            && some_type(self, t, super::checker::Checker::is_generic_type_with_union_constraint)
+            && self.some_generic_type_with_union_constraint(t)
             && (self.is_constraint_position(t, reference)
                 || self.has_contextual_type_with_no_generic_types(reference, check_mode));
         if substitute_constraints {
@@ -2265,8 +2263,7 @@ impl Checker {
         if Self::is_no_infer_type(t) {
             t = t.as_substitution_type().base_type.get().unwrap();
         }
-        let position_read =
-            some_type(self, t, super::checker::Checker::is_generic_type_with_union_constraint);
+        let position_read = self.some_generic_type_with_union_constraint(t);
         let substitute_constraints = position_read
             && (self.is_constraint_position(t, reference)
                 || self.has_contextual_type_with_no_generic_types(reference, CheckMode::Normal));
@@ -2301,6 +2298,23 @@ impl Checker {
                     );
                     self.is_generic_index_type(index_type)
                 })
+    }
+
+    /// `someType(t, isGenericTypeWithUnionConstraint)`. tsrs: a union of primitives has no instantiable or
+    /// intersection constituent, and the others are skipped by their flags before the call.
+    #[inline]
+    fn some_generic_type_with_union_constraint(&mut self, t: P<Type>) -> bool {
+        const GENERIC_OR_INTERSECTION: TypeFlags =
+            TypeFlags::Instantiable.union(TypeFlags::Intersection);
+        if t.flags().intersects(TypeFlags::Union) {
+            return !t.object_flags().intersects(ObjectFlags::PrimitiveUnion)
+                && t.types().iter().any(|&t| {
+                    t.flags().intersects(GENERIC_OR_INTERSECTION)
+                        && self.is_generic_type_with_union_constraint(t)
+                });
+        }
+        t.flags().intersects(GENERIC_OR_INTERSECTION)
+            && self.is_generic_type_with_union_constraint(t)
     }
 
     // checker.go:32008
@@ -2479,7 +2493,7 @@ impl Checker {
                 // (See #44364 and #45031 for relevant implementation PRs)
                 if meta_prop.keyword_token == Kind::ImportKeyword && node.text() == "meta" {
                     let import_meta_type = self.get_global_import_meta_expression_type();
-                    return import_meta_type.as_object_type().members()?.lookup("meta");
+                    return self.get_member(import_meta_type, "meta");
                 }
                 // no other meta properties are valid syntax, thus no others should have symbols
                 return None;

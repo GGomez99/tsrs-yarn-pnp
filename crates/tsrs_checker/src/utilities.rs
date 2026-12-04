@@ -1267,6 +1267,7 @@ pub(crate) fn is_declaration_readonly(declaration: P<Node>) -> bool {
 
 impl<T: Copy + Eq + std::hash::Hash> CheckerOrderedSet<T> {
     // utilities.go:884
+    #[inline]
     pub(crate) fn contains(&self, value: T) -> bool {
         match &self.values_by_key {
             None => self.values.contains(&value),
@@ -1275,20 +1276,50 @@ impl<T: Copy + Eq + std::hash::Hash> CheckerOrderedSet<T> {
     }
 
     // utilities.go:892
+    #[inline]
     pub(crate) fn add(&mut self, value: T) {
         self.values.push(value);
         // Small sets are served by a linear scan over values; only materialize the map once the set
         // grows large enough for hashing to win.
-        if self.values_by_key.is_none() {
-            if self.values.len() <= ORDERED_SET_MAP_THRESHOLD {
-                return;
+        match &mut self.values_by_key {
+            None if self.values.len() <= ORDERED_SET_MAP_THRESHOLD => {}
+            None => self.materialize_map(),
+            Some(values_by_key) => {
+                values_by_key.insert(value);
             }
-            let mut m =
-                FxHashSet::with_capacity_and_hasher(self.values.len(), rustc_hash::FxBuildHasher);
-            m.extend(self.values[..self.values.len() - 1].iter().copied());
-            self.values_by_key = Some(m);
         }
-        self.values_by_key.as_mut().unwrap().insert(value);
+    }
+
+    /// tsrs-only: `contains` and, when absent, `add`, with one hash probe once the map exists.
+    #[inline]
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        match &mut self.values_by_key {
+            None => {
+                if self.values.contains(&value) {
+                    return false;
+                }
+                self.values.push(value);
+                if self.values.len() > ORDERED_SET_MAP_THRESHOLD {
+                    self.materialize_map();
+                }
+            }
+            Some(values_by_key) => {
+                if !values_by_key.insert(value) {
+                    return false;
+                }
+                self.values.push(value);
+            }
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_map(&mut self) {
+        let mut m =
+            FxHashSet::with_capacity_and_hasher(self.values.len(), rustc_hash::FxBuildHasher);
+        m.extend(self.values.iter().copied());
+        self.values_by_key = Some(m);
     }
 }
 
@@ -1783,9 +1814,19 @@ pub(crate) fn for_each_yield_expression(
             Kind::EnumDeclaration
             | Kind::InterfaceDeclaration
             | Kind::ModuleDeclaration
-            | Kind::TypeAliasDeclaration => {
-                // These are not allowed inside a generator now, but eventually they may be allowed
+            | Kind::TypeAliasDeclaration
+            | Kind::Identifier
+            | Kind::StringLiteral
+            | Kind::NumericLiteral
+            | Kind::NoSubstitutionTemplateLiteral
+            | Kind::ThisKeyword
+            | Kind::TrueKeyword
+            | Kind::FalseKeyword
+            | Kind::NullKeyword => {
+                // The declarations are not allowed inside a generator now, but eventually they may be allowed
                 // as local types. Regardless, skip them to avoid the work.
+                // tsrs: the other kinds have no children (most visited nodes), so `is_part_of_type_node` cannot
+                // change the answer.
             }
             _ => {
                 if ast::is_function_like(node) {

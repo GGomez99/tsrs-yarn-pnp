@@ -29,6 +29,19 @@ fn literal_value_to_string(value: Option<LiteralValue>) -> String {
     }
 }
 
+/// tsrs-only: `Checker::effect_mark`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EffectMark {
+    type_count: u32,
+    instantiation_count: u32,
+    total_instantiation_count: u32,
+    impure: u32,
+    diagnostic_adds: u32,
+    too_complex_reports: u32,
+    resolution_cycles: u32,
+    members_reset_epoch: u32,
+}
+
 impl Checker {
     // checker.go:26123
     #[cfg_attr(
@@ -105,8 +118,8 @@ impl Checker {
             ) || includes.intersects(TypeFlags::Void)
                 && includes.intersects(TypeFlags::Undefined)
             {
-                type_set = self.remove_redundant_literal_types(
-                    &type_set,
+                self.remove_redundant_literal_types(
+                    &mut type_set,
                     includes,
                     union_reduction == UnionReduction::Subtype,
                 );
@@ -116,12 +129,12 @@ impl Checker {
             {
                 // tsrs: relations and inference; never stored in the union front cache (unioncache.rs).
                 self.union_front_cache.impure = self.union_front_cache.impure.wrapping_add(1);
-                type_set = self.remove_string_literals_matched_by_template_literals(&type_set);
+                self.remove_string_literals_matched_by_template_literals(&mut type_set);
             }
             if includes.intersects(TypeFlags::IncludesConstrainedTypeVariable) {
                 // tsrs: reads base constraints; never stored in the union front cache (unioncache.rs).
                 self.union_front_cache.impure = self.union_front_cache.impure.wrapping_add(1);
-                type_set = self.remove_constrained_type_variables(&type_set);
+                self.remove_constrained_type_variables(&mut type_set);
             }
             if union_reduction == UnionReduction::Subtype {
                 match self.remove_subtypes(&type_set, includes.intersects(TypeFlags::Object)) {
@@ -389,32 +402,41 @@ impl Checker {
     // checker.go:26308
     fn remove_redundant_literal_types(
         &mut self,
-        types: &[P<Type>],
+        types: &mut Vec<P<Type>>,
         includes: TypeFlags,
         reduce_void_undefined: bool,
-    ) -> Vec<P<Type>> {
-        let mut types = types.to_vec();
+    ) {
+        // tsrs: Go's per-constituent tests of `includes`, made once: the constituent kinds a broader type absorbs.
+        let mut absorbed = TypeFlags::empty();
+        if includes.intersects(TypeFlags::String) {
+            absorbed |=
+                TypeFlags::StringLiteral | TypeFlags::TemplateLiteral | TypeFlags::StringMapping;
+        }
+        if includes.intersects(TypeFlags::Number) {
+            absorbed |= TypeFlags::NumberLiteral;
+        }
+        if includes.intersects(TypeFlags::BigInt) {
+            absorbed |= TypeFlags::BigIntLiteral;
+        }
+        if includes.intersects(TypeFlags::ESSymbol) {
+            absorbed |= TypeFlags::UniqueESSymbol;
+        }
+        if reduce_void_undefined && includes.intersects(TypeFlags::Void) {
+            absorbed |= TypeFlags::Undefined;
+        }
+        // Without those and without literals there is no fresh literal either.
+        if absorbed.is_empty() && !includes.intersects(TypeFlags::Freshable) {
+            return;
+        }
         let mut i = types.len();
         while i > 0 {
             i -= 1;
             let t = types[i];
-            let flags = t.flags();
-            let remove = flags.intersects(
-                TypeFlags::StringLiteral | TypeFlags::TemplateLiteral | TypeFlags::StringMapping,
-            ) && includes.intersects(TypeFlags::String)
-                || flags.intersects(TypeFlags::NumberLiteral)
-                    && includes.intersects(TypeFlags::Number)
-                || flags.intersects(TypeFlags::BigIntLiteral)
-                    && includes.intersects(TypeFlags::BigInt)
-                || flags.intersects(TypeFlags::UniqueESSymbol)
-                    && includes.intersects(TypeFlags::ESSymbol)
-                || reduce_void_undefined
-                    && flags.intersects(TypeFlags::Undefined)
-                    && includes.intersects(TypeFlags::Void)
+            let remove = t.flags().intersects(absorbed)
                 || is_fresh_literal_type(t)
                     && contains_regular_literal_type(
                         self,
-                        &types,
+                        types,
                         i,
                         t.as_literal_type().regular_type().unwrap(),
                     );
@@ -422,18 +444,13 @@ impl Checker {
                 types.remove(i);
             }
         }
-        types
     }
 
     // checker.go:26327
-    fn remove_string_literals_matched_by_template_literals(
-        &mut self,
-        types: &[P<Type>],
-    ) -> Vec<P<Type>> {
-        let mut types = types.to_vec();
+    fn remove_string_literals_matched_by_template_literals(&mut self, types: &mut Vec<P<Type>>) {
         let mut templates: Vec<P<Type>> = Vec::new();
         // Keep this measured hot collector as a loop; see notes/perf-iterator-regressions.md.
-        for &t in &types {
+        for &t in types.iter() {
             if self.is_pattern_literal_type(t) {
                 templates.push(t);
             }
@@ -465,7 +482,6 @@ impl Checker {
                 }
             }
         }
-        types
     }
 
     // checker.go:26344
@@ -486,11 +502,10 @@ impl Checker {
     }
 
     // checker.go:26351
-    fn remove_constrained_type_variables(&mut self, types: &[P<Type>]) -> Vec<P<Type>> {
-        let mut types = types.to_vec();
+    fn remove_constrained_type_variables(&mut self, types: &mut Vec<P<Type>>) {
         let mut type_variables: Vec<P<Type>> = Vec::new();
         // First collect a list of the type variables occurring in constraining intersections.
-        for &t in &types {
+        for &t in types.iter() {
             if t.flags().intersects(TypeFlags::Intersection)
                 && t.object_flags_lazy().intersects(ObjectFlags::IsConstrainedTypeVariable)
             {
@@ -505,7 +520,7 @@ impl Checker {
         for &type_variable in &type_variables {
             let mut primitives: Vec<P<Type>> = Vec::new();
             // First collect the primitive types from the constraining intersections.
-            for &t in &types {
+            for &t in types.iter() {
                 if t.flags().intersects(TypeFlags::Intersection)
                     && t.object_flags_lazy().intersects(ObjectFlags::IsConstrainedTypeVariable)
                 {
@@ -536,10 +551,9 @@ impl Checker {
                         }
                     }
                 }
-                insert_type(self, &mut types, type_variable);
+                insert_type(self, types, type_variable);
             }
         }
-        types
     }
 
     // Go returns nil ("too complex") as a distinct result, hence Option.
@@ -604,10 +618,11 @@ impl Checker {
         // are no any and unknown types in the array. Thus, the only possible supertypes for primitive types are empty
         // object types, and if none of those are present we can exclude primitive types from the subtype check.
         let has_empty_object = has_object_types
-            && types.clone().into_iter().any(|t| {
-                t.flags().intersects(TypeFlags::Object)
-                    && !self.is_generic_mapped_type(t)
-                    && self.is_empty_structured_type(t)
+            && types.iter().any(|&t| {
+                t.flags().intersects(TypeFlags::Object) && !self.is_generic_mapped_type(t) && {
+                    self.resolve_structured_type_members(t);
+                    self.is_empty_resolved_type(t)
+                }
             });
         let length = types.len() as i64;
         let mut i = types.len();
@@ -945,9 +960,7 @@ impl Checker {
             let too_complex_before = self.too_complex_reports;
             let r;
             if includes.intersects(TypeFlags::Union) {
-                let (ts, reduced) = self.intersect_unions_of_primitive_types(type_set);
-                *type_set = ts;
-                if reduced {
+                if self.intersect_unions_of_primitive_types(type_set) {
                     // When the intersection creates a reduced set (which might mean that *all* union types have
                     // disappeared), we restart the operation to get a new set of combined flags. Once we have
                     // reduced we'll never reduce again, so this occurs at most once.
@@ -1146,14 +1159,13 @@ impl Checker {
                     includes |= TypeFlags::IncludesMissingType;
                     t = self.undefined_type;
                 }
-                if !type_set.contains(t) {
-                    if t.flags().intersects(TypeFlags::Unit) && includes.intersects(TypeFlags::Unit)
-                    {
-                        // We have seen two distinct unit types which means we should reduce to an
-                        // empty intersection. Adding TypeFlags.NonPrimitive causes that to happen.
-                        includes |= TypeFlags::NonPrimitive;
-                    }
-                    type_set.add(t);
+                if type_set.insert(t)
+                    && t.flags().intersects(TypeFlags::Unit)
+                    && includes.intersects(TypeFlags::Unit)
+                {
+                    // We have seen two distinct unit types which means we should reduce to an
+                    // empty intersection. Adding TypeFlags.NonPrimitive causes that to happen.
+                    includes |= TypeFlags::NonPrimitive;
                 }
             }
             includes |= flags & TypeFlags::IncludesMask;
@@ -1224,10 +1236,9 @@ impl Checker {
     // first with a union containing an intersection of those primitive types, then remove the
     // other unions and return true. Otherwise, do nothing and return false.
     // checker.go:26813
-    fn intersect_unions_of_primitive_types(&mut self, types: &[P<Type>]) -> (Vec<P<Type>>, bool) {
-        let mut types = types.to_vec();
+    fn intersect_unions_of_primitive_types(&mut self, types: &mut Vec<P<Type>>) -> bool {
         let Some(index) = types.iter().position(|&t| is_primitive_union(t)) else {
-            return (types, false);
+            return false;
         };
         // Remove all but the first union of primitive types and collect them in
         // the unionTypes array.
@@ -1244,7 +1255,7 @@ impl Checker {
         }
         // Return false if there was only one union of primitive types
         if union_types.len() == 1 {
-            return (types, false);
+            return false;
         }
         // We have more than one union of primitive types, now intersect them. For each
         // type in each union we check if the type is matched in every union and if so
@@ -1259,7 +1270,7 @@ impl Checker {
                 AliasArg::None, /*alias*/
                 None,           /*origin*/
             );
-            return (types, true);
+            return true;
         }
         // tsrs-only: `checked` is a seen-set. Under a total order (`Program::source_files_complete`) only identical types
         // compare equal, so a hash set answers as the binary search does; otherwise it stays Go's sorted list.
@@ -1299,7 +1310,7 @@ impl Checker {
             AliasArg::None, /*alias*/
             None,           /*origin*/
         );
-        (types, true)
+        true
     }
 
     /// tsrs-only: the `result` list of `intersect_unions_of_primitive_types` without a binary search per member into
@@ -1319,7 +1330,11 @@ impl Checker {
             return None;
         }
         let all = u64::MAX >> (64 - count);
-        let mut masks: FxHashMap<P<Type>, u64> = FxHashMap::default();
+        // One entry per distinct member: room for the largest union's, growing for members only the others have.
+        let mut masks: FxHashMap<P<Type>, u64> = FxHashMap::with_capacity_and_hasher(
+            union_types.iter().map(|u| u.types().len()).max().unwrap_or(0),
+            rustc_hash::FxBuildHasher,
+        );
         for (i, &u) in union_types.iter().enumerate() {
             for &t in u.types() {
                 if t.flags().intersects(TypeFlags::AnyOrUnknown | TypeFlags::Undefined)
@@ -1435,6 +1450,32 @@ impl Checker {
         let mut intersections: Vec<P<Type>> = Vec::new();
         // Every iteration overwrites each union position; the others keep `types[j]`.
         let mut constituents = types.to_vec();
+        // tsrs-only: one union among literal operands: `intersect_literal_types` of the operands that stay, once, so
+        // each literal member costs a comparison.
+        let mut unions =
+            (0..types.len()).filter(|&k| types[k].flags().intersects(TypeFlags::Union));
+        if let (Some(j), None) = (unions.next(), unions.next()) {
+            let others: SmallVec<[P<Type>; 4]> =
+                types.iter().enumerate().filter(|&(k, _)| k != j).map(|(_, &t)| t).collect();
+            if let Some(fixed) = self.intersect_literal_types(&others) {
+                for &s in types[j].types() {
+                    let t = if s.flags().intersects(TypeFlags::Literal) {
+                        if self.get_regular_type_of_literal_type(s) == fixed {
+                            fixed
+                        } else {
+                            self.never_type
+                        }
+                    } else {
+                        constituents[j] = s;
+                        self.get_intersection_type_ex(&constituents, flags, AliasArg::None)
+                    };
+                    if !t.flags().intersects(TypeFlags::Never) {
+                        intersections.push(t);
+                    }
+                }
+                return intersections;
+            }
+        }
         for i in 0..count {
             let mut n = i;
             for j in (0..types.len()).rev() {
@@ -1445,13 +1486,40 @@ impl Checker {
                     n /= length;
                 }
             }
-            let t =
-                self.get_intersection_type_ex(&constituents, flags, AliasArg::None /*alias*/);
+            let t = match self.intersect_literal_types(&constituents) {
+                Some(t) => t,
+                None => {
+                    self.get_intersection_type_ex(
+                        &constituents,
+                        flags,
+                        AliasArg::None, /*alias*/
+                    )
+                }
+            };
             if !t.flags().intersects(TypeFlags::Never) {
                 intersections.push(t);
             }
         }
         intersections
+    }
+
+    /// tsrs-only: `get_intersection_type_ex` of literal types, which creates and caches nothing: their common regular
+    /// type, or never for two distinct ones (distinct unit types). None when one is not a literal type. A literal
+    /// crossed with a union of thousands of literals spent most of its time building one-element type sets.
+    fn intersect_literal_types(&mut self, types: &[P<Type>]) -> Option<P<Type>> {
+        let mut common = None;
+        for &t in types {
+            if !t.flags().intersects(TypeFlags::Literal) {
+                return None;
+            }
+            let regular = self.get_regular_type_of_literal_type(t);
+            if common.is_some_and(|c| c != regular) {
+                common = Some(self.never_type);
+            } else if common.is_none() {
+                common = Some(regular);
+            }
+        }
+        common
     }
 }
 
@@ -1499,7 +1567,7 @@ impl Checker {
     #[inline(never)]
     fn is_empty_anonymous_object_type_worker(&mut self, t: P<Type>) -> bool {
         if t.object_flags_lazy().intersects(ObjectFlags::MembersResolved) {
-            if self.is_empty_resolved_type(t.as_structured_type()) {
+            if self.is_empty_resolved_type(t) {
                 return true;
             }
         } else {
@@ -1516,29 +1584,14 @@ impl Checker {
         false
     }
 
-    // isEmptyResolvedType(resolveStructuredTypeMembers(t)); notes/mem-lazy.md L11: a type with a lazy member table
-    // (an instantiated reference, never anyFunctionType) is asked without resolving it.
-    fn is_empty_structured_type(&mut self, t: P<Type>) -> bool {
-        if self.lazy_empty
-            && let Some(lm) = self.get_ready_lazy_member_table(t)
-        {
-            self.lazy_member_stats.empty_lazy_queries += 1;
-            let ready = lm.ready.get().unwrap();
-            return ready.call_signatures.get().is_empty()
-                && ready.construct_signatures.get().is_empty()
-                && ready.index_infos.get().is_empty()
-                && !self.has_properties_of_structured_type(t);
-        }
-        let resolved = self.resolve_structured_type_members(t);
-        self.is_empty_resolved_type(resolved)
-    }
-
     // checker.go:26951
-    fn is_empty_resolved_type(&self, t: &'static StructuredType) -> bool {
-        !std::ptr::eq(t, self.any_function_type.as_structured_type())
-            && t.properties().is_empty()
-            && t.signatures().is_empty()
-            && t.index_infos().is_empty()
+    /// Takes the type whose members were resolved (Go passes the resolved `StructuredType`).
+    fn is_empty_resolved_type(&self, t: P<Type>) -> bool {
+        let resolved = t.as_structured_type();
+        t != self.any_function_type
+            && !has_properties(t)
+            && resolved.signatures().is_empty()
+            && resolved.index_infos().is_empty()
     }
 
     // checker.go:26955
@@ -1547,7 +1600,8 @@ impl Checker {
             if self.is_generic_mapped_type(t) {
                 return false;
             }
-            return self.is_empty_structured_type(t);
+            self.resolve_structured_type_members(t);
+            return self.is_empty_resolved_type(t);
         } else if t.flags().intersects(TypeFlags::NonPrimitive) {
             return true;
         } else if t.flags().intersects(TypeFlags::Union) {
@@ -1742,7 +1796,8 @@ impl Checker {
 /// Sorts `types` by `compare_types` when it consists of ascending runs starting at 0 and at each of `run_starts`
 /// (`add_types_to_union`): one type next to a run is inserted by binary search, other runs are merged pairwise, which
 /// takes at most n comparisons per round and ceil(log2 runs) rounds. Requires `compare_types` to be a total order in
-/// which only identical types compare equal; a type in several runs ends up repeated next to itself.
+/// which only identical types compare equal. A type in two merged runs is kept once; one repeated within a run, or
+/// inserted next to itself, stays repeated next to itself.
 fn merge_ascending_runs(c: &mut Checker, types: &mut Vec<P<Type>>, run_starts: &[usize]) {
     let n = types.len();
     if let [mid] = *run_starts
@@ -1773,14 +1828,14 @@ fn merge_ascending_runs(c: &mut Checker, types: &mut Vec<P<Type>>, run_starts: &
                     c,
                     &src[bounds[j]..bounds[j + 1]],
                     &src[bounds[j + 1]..bounds[j + 2]],
-                    false, /*dedup*/
+                    true, /*dedup*/
                     &mut |_, t| dst.push(t),
                 );
-                next.push(bounds[j + 2]);
+                next.push(dst.len());
                 j += 2;
             } else {
                 dst.extend_from_slice(&src[bounds[j]..bounds[j + 1]]);
-                next.push(bounds[j + 1]);
+                next.push(dst.len());
                 j += 1;
             }
         }
@@ -1892,21 +1947,6 @@ fn contains_regular_literal_type(
         return true;
     }
     contains_type(c, types, regular)
-}
-
-/// Whether every type of the sorted, unique `source` is in the sorted, unique `target`. tsrs-only: `contains_type` for each source type binary-searches the target
-/// with `compare_types`; in sorted lists each source type can only be found after the previous one's position, so a
-/// forward scan by identity answers the same with no comparisons. Used when the scan is the cheaper of the two.
-pub(crate) fn is_sorted_subset(source: &[P<Type>], target: &[P<Type>]) -> bool {
-    let mut rest = target;
-    !(source.iter().any(|&t| {
-        match rest.iter().position(|&u| u == t) {
-            Some(k) => rest = &rest[k + 1..],
-            None => return true,
-        }
-
-        false
-    }))
 }
 
 // checker.go:27091
@@ -2140,7 +2180,7 @@ impl Checker {
         {
             origin = Some(self.new_index_type(t, IndexFlags::None));
         }
-        let props = self.get_properties_of_type(t);
+        let props = self.get_layout_properties_of_type(t);
         let index_infos = self.get_index_infos_of_type(t);
         let mut types: Vec<P<Type>> = Vec::with_capacity(props.len() + index_infos.len());
         types.extend(
@@ -2550,8 +2590,13 @@ impl Checker {
     /// with the same object type, index type and flags. The store rule is the union front cache's
     /// (unioncache.rs): a call is stored only if it created no type but the one it returns, instantiated nothing,
     /// took no impure union reduction, added no diagnostic and did not return `errorType`; such a call reads only
-    /// caches that grow, so a later identical call returns the same answer. `TSRS_IA_MEMO=0` turns it off, `=shadow`
-    /// computes every hit again and panics on a different answer.
+    /// caches that grow and resolved members, so a later identical call returns the same answer. Members are final
+    /// only outside a member resolution: a resolver installs an empty member table before the real one, and a lazy
+    /// mapped-type lookup shows no member while it creates one, so the memo is neither read nor written while one is
+    /// in progress (`members_resolving`). The members of a class or interface are also reset in two places
+    /// (`get_base_types` and, under `--fast`, `canonicalize_base_type_cycles`), and TypeScript then reads them again:
+    /// both empty the memo (`forget_indexed_access_memo`), and a call during which that happened is not stored.
+    /// `TSRS_IA_MEMO=0` turns it off, `=shadow` computes every hit again and panics on a different answer.
     fn get_indexed_access_type_by_union_memoized(
         &mut self,
         object_type: P<Type>,
@@ -2559,7 +2604,7 @@ impl Checker {
         access_flags: AccessFlags,
     ) -> Option<P<Type>> {
         let mode = crate::unioncache::indexed_access_memo_mode();
-        if mode == crate::unioncache::UnionCacheMode::Off {
+        if mode == crate::unioncache::UnionCacheMode::Off || self.members_resolving != 0 {
             return self.get_indexed_access_type_or_undefined_inner(
                 object_type,
                 index_type,
@@ -2589,12 +2634,8 @@ impl Checker {
             }
             return cached;
         }
-        let type_count = self.type_count;
-        let instantiation_count = self.instantiation_count;
-        let total_instantiation_count = self.total_instantiation_count;
-        let impure = self.union_front_cache.impure;
-        let diagnostic_count = self.diagnostics.count() + self.suggestion_diagnostics.count();
-        let too_complex_reports = self.too_complex_reports;
+        let mark = self.effect_mark();
+        let resets = self.indexed_access_memo_resets;
         let result = self.get_indexed_access_type_or_undefined_inner(
             object_type,
             index_type,
@@ -2602,24 +2643,57 @@ impl Checker {
             None,
             AliasArg::None,
         );
-        let created = type_count != self.type_count
-            && !(self.type_count == type_count + 1
-                && result.is_some_and(|r| r.id.0 == self.type_count));
-        let instantiated = instantiation_count != self.instantiation_count
-            || total_instantiation_count != self.total_instantiation_count;
-        let impure = impure != self.union_front_cache.impure;
-        let reported = diagnostic_count
-            != self.diagnostics.count() + self.suggestion_diagnostics.count()
-            || too_complex_reports != self.too_complex_reports;
-        if !(created || instantiated || impure || reported || result == Some(self.error_type)) {
+        if self.effect_free_since(mark, result)
+            && resets == self.indexed_access_memo_resets
+            && result != Some(self.error_type)
+        {
             self.indexed_access_union_memo.insert(key, result);
         }
         result
     }
 
+    /// Empties `indexed_access_union_memo` when members it may have read are reset, so that the accesses are
+    /// resolved again from the new members, as TypeScript resolves every such access.
+    pub(crate) fn forget_indexed_access_memo(&mut self) {
+        self.indexed_access_union_memo.clear();
+        self.indexed_access_memo_resets = self.indexed_access_memo_resets.wrapping_add(1);
+    }
+
+    /// tsrs-only: the counters a computation's side effects move, for the memos that Go does not have
+    /// (`indexed_access_union_memo`, `template_literal_results`).
+    pub(crate) fn effect_mark(&self) -> EffectMark {
+        EffectMark {
+            type_count: self.type_count,
+            instantiation_count: self.instantiation_count,
+            total_instantiation_count: self.total_instantiation_count,
+            impure: self.union_front_cache.impure,
+            diagnostic_adds: self.diagnostic_adds,
+            too_complex_reports: self.too_complex_reports,
+            resolution_cycles: self.resolution_cycles,
+            members_reset_epoch: self.members_reset_epoch,
+        }
+    }
+
+    /// tsrs-only: whether the computation since `mark` may be memoized: it created no type but `result` (the last one
+    /// created), instantiated nothing, took no impure union reduction (unioncache.rs), added no diagnostic (duplicates
+    /// and ones dropped while serializing included), hit no resolution cycle, reset no members, and ran outside every
+    /// member resolution. Such a computation read only finished state and caches that grow, so a repeat would return
+    /// the same answer and do nothing else. A memo that stored anything else would skip a repeat's TS2589, TS2590 or
+    /// TS5115, its instantiation count, or the types it creates, in both modes: for example an answer read from an
+    /// interface whose base types are still being resolved (it looks base-less until the cycle is reported and its
+    /// members are reset). Go has none of these memos, so the rule is the same under Go-compatible history.
+    pub(crate) fn effect_free_since(&self, mark: EffectMark, result: Option<P<Type>>) -> bool {
+        let created = mark.type_count != self.type_count
+            && !(self.type_count == mark.type_count + 1
+                && result.is_some_and(|r| r.id.0 == self.type_count));
+        !created
+            && self.members_resolving == 0
+            && mark == EffectMark { type_count: mark.type_count, ..self.effect_mark() }
+    }
+
     /// A literal index into a tuple of required elements is that element's type argument, and `"length"` is the
     /// arity literal (tsgo-opt `tryFastTupleIndexedAccess`). Any other index returns `None` and takes the slow path
-    /// with its errors. Callers use it only under `lazy_tuples`: unlike the slow path it neither resolves the tuple's
+    /// with its errors. Callers use it only under `lazy_members`: unlike the slow path it neither resolves the tuple's
     /// members nor counts the element instantiation.
     pub(crate) fn try_fast_tuple_indexed_access(
         &mut self,
@@ -2673,7 +2747,7 @@ impl Checker {
         if object_type == self.wildcard_type || index_type == self.wildcard_type {
             return Some(self.wildcard_type);
         }
-        if self.lazy_tuples
+        if self.lazy_members
             && access_node.is_none()
             && alias.is_none()
             && access_flags.is_empty()
@@ -2716,7 +2790,8 @@ impl Checker {
             }
             // Defer the operation by creating an indexed access type.
             let persistent_access_flags = access_flags & AccessFlags::Persistent;
-            let key = get_indexed_access_key(object_type, index_type, access_flags, alias);
+            let key =
+                get_indexed_access_key(object_type, index_type, persistent_access_flags, alias);
             if let Some(t) = self.indexed_access_types.get(&key) {
                 return Some(t);
             }
@@ -3046,9 +3121,8 @@ impl Checker {
                         ));
                         return Some(self.undefined_type);
                     } else if index_type.flags().intersects(TypeFlags::Number | TypeFlags::String) {
-                        let mut types: Vec<P<Type>> = object_type
-                            .as_structured_type()
-                            .properties()
+                        let mut types: Vec<P<Type>> = self
+                            .get_properties(object_type)
                             .iter()
                             .map(|&prop| self.get_type_of_symbol(prop))
                             .collect();
@@ -3480,8 +3554,9 @@ impl Checker {
     // checker.go:27835
     pub(crate) fn is_string_index_signature_only_type_worker(&mut self, t: P<Type>) -> bool {
         t.flags().intersects(TypeFlags::Object)
+            && !t.object_flags().intersects(ObjectFlags::ClassOrInterface | ObjectFlags::Reference)
             && !self.is_generic_mapped_type(t)
-            && !self.has_properties_of_structured_type(t)
+            && self.get_layout_properties_of_type(t).is_empty()
             && self.get_index_infos_of_type(t).len() == 1
             && {
                 let string_type = self.string_type;

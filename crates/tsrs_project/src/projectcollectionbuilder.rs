@@ -29,7 +29,7 @@ use crate::configfileregistrybuilder::{
 };
 use crate::dirty::{self, Shared, SyncMapEntry, Value};
 use crate::extendedconfigcache::ExtendedConfigCache;
-use crate::filechange::FileChangeSummary;
+use crate::filechange::{EXCESSIVE_CHANGE_THRESHOLD, FileChangeSummary};
 use crate::logging::LogTree;
 use crate::watch::PatternsAndIgnored;
 use crate::overlayfs::{OverlayMap, ToPath};
@@ -402,6 +402,22 @@ impl ProjectCollectionBuilder {
             }
         }
 
+        // Projects that are still the default for API-opened files must be retained.
+        let api_open_files: Vec<(Path, ApiOpenedFile)> = self
+            .api_state
+            .borrow()
+            .open_files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (path, file) in &api_open_files {
+            if let Some(entry) = self.find_default_configured_project(&file.file_name, path)
+                && let Some(p) = &mut projects_to_close
+            {
+                p.remove(&entry.value().unwrap().config_file_path);
+            }
+        }
+
         if let Some(projects_to_close) = &projects_to_close {
             #[expect(
                 clippy::iter_over_hash_type,
@@ -610,16 +626,27 @@ impl ProjectCollectionBuilder {
         let deleted_files = to_paths(&summary.deleted);
         let created_files = to_paths(&summary.created);
         if self.content_mapper_host.is_some() {
-            let mut all_watch_changes =
-                Vec::with_capacity(changed_files.len() + deleted_files.len() + created_files.len());
-            all_watch_changes.extend(changed_files.iter().cloned());
+            // Mapper processes read from disk, so overlay-only changes cannot affect their configuration.
+            let mut all_watch_changes = to_paths(&summary.disk_changed);
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "the refresh only tests membership of each path; Go ranges the set too"
+            )]
+            for uri in summary.changed.keys() {
+                let path = (self.to_path)(&uri.file_name());
+                if !self.overlays.contains_key(&path) && !summary.disk_changed.has(uri) {
+                    all_watch_changes.push(path);
+                }
+            }
             all_watch_changes.extend(deleted_files.iter().cloned());
+            let refresh_all =
+                summary.invalidate_all || all_watch_changes.len() > EXCESSIVE_CHANGE_THRESHOLD;
             all_watch_changes.extend(created_files.iter().cloned());
             self.for_each_project(|entry| {
                 self.refresh_content_mapper_project_for_changes(
                     entry,
                     &all_watch_changes,
-                    summary.has_excessive_non_create_watch_events(),
+                    refresh_all,
                     logger,
                 );
                 true
@@ -743,8 +770,8 @@ impl ProjectCollectionBuilder {
     // solution tree built for a freshly opened overlay file). Every other configured
     // project is deleted, the inferred project roots are recomputed, and the config file
     // registry is cleaned up. This is the shared mechanism that keeps the set of loaded
-    // projects minimal for both LSP file opens and API file opens/closes.
-    fn cleanup_configured_projects(&self, retain: Option<&Set<Path>>, logger: &LogTree) {
+    // projects minimal for LSP file opens, idle cleanup, and API file opens/closes.
+    pub(crate) fn cleanup_configured_projects(&self, retain: Option<&Set<Path>>, logger: &LogTree) {
         let to_remove_projects: RefCell<Set<Path>> = RefCell::new(Set::default());
         self.configured_projects.range(|entry| {
             to_remove_projects.borrow_mut().add(entry.key().0);
@@ -1752,11 +1779,12 @@ impl ProjectCollectionBuilder {
             .into_iter()
             .filter(|f| self.is_supported_in_inferred_project(f))
             .collect();
-        let mut project_references: Vec<ProjectReference> = Vec::new();
+        let mut project_references: Option<Vec<ProjectReference>> = None;
         let mut config_file_parsing_diagnostics: Vec<P<Diagnostic>> = Vec::new();
         if let Some(project) = self.inferred_project.value() {
             let command_line = project.command_line.unwrap();
-            project_references = command_line.project_references().to_vec();
+            project_references = (!command_line.project_references_is_nil())
+                .then(|| command_line.project_references().to_vec());
             config_file_parsing_diagnostics.clone_from(&command_line.errors);
         }
         self.update_inferred_project(
@@ -1775,7 +1803,7 @@ impl ProjectCollectionBuilder {
         project_id: SyntheticProjectID,
         root_file_names: Vec<String>,
         compiler_options: Option<P<CompilerOptions>>,
-        project_references: Vec<ProjectReference>,
+        project_references: Option<Vec<ProjectReference>>,
         config_file_parsing_diagnostics: Vec<P<Diagnostic>>,
         module_resolver_factory: ModuleResolverFactoryRef,
         module_resolver_id: u64,
@@ -1825,7 +1853,7 @@ impl ProjectCollectionBuilder {
                     )
                     || !project_references_equal(
                         command_line.project_references(),
-                        &project_references,
+                        project_references.as_deref().unwrap_or_default(),
                     )
                     || !diagnostics_equal(&command_line.errors, &config_file_parsing_diagnostics)
                     || command_line.content_mappers() != new_command_line.content_mappers()
@@ -1852,7 +1880,7 @@ impl ProjectCollectionBuilder {
         &self,
         root_file_names: Vec<String>,
         compiler_options: Option<P<CompilerOptions>>,
-        project_references: Vec<ProjectReference>,
+        project_references: Option<Vec<ProjectReference>>,
         config_file_parsing_diagnostics: Vec<P<Diagnostic>>,
         content_mappers: Vec<Mapper>,
         logger: &LogTree,
@@ -1898,7 +1926,7 @@ impl ProjectCollectionBuilder {
         &self,
         root_file_names: Vec<String>,
         compiler_options: Option<P<CompilerOptions>>,
-        project_references: Vec<ProjectReference>,
+        project_references: Option<Vec<ProjectReference>>,
         config_file_parsing_diagnostics: Vec<P<Diagnostic>>,
         content_mappers: Vec<Mapper>,
         logger: &LogTree,
@@ -1942,7 +1970,7 @@ impl ProjectCollectionBuilder {
                     )
                     || !project_references_equal(
                         command_line.project_references(),
-                        &project_references,
+                        project_references.as_deref().unwrap_or_default(),
                     )
                     || !diagnostics_equal(&command_line.errors, &config_file_parsing_diagnostics)
                     || command_line.content_mappers() != new_command_line.content_mappers()

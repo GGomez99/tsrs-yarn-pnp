@@ -54,6 +54,59 @@ fn read_config_file_and_errors() {
 }
 
 #[test]
+fn parse_config_file_text_to_json_and_errors() {
+    let dir = TempDir::new("textjson");
+    let s = session(&dir.dir(), false);
+    let request = |file_name: &str, text: &str| {
+        format!(r#"{{"fileName":{},"jsonText":{}}}"#, quote(file_name), quote(text))
+    };
+    // Comments and trailing commas are accepted; no error field without a parse error (upstream sync/async test).
+    let r = call(
+        &s,
+        "parseConfigFileTextToJson",
+        &request(
+            "/tsconfig.json",
+            "{\n  // Comments and trailing commas are supported.\n  \"compilerOptions\": { \"strict\": true, },\n}",
+        ),
+    );
+    assert_eq!(json_text(&r), r#"{"config":{"compilerOptions":{"strict":true}}}"#);
+    // A parse error keeps the recovered config and reports the first diagnostic, in a file rooted at the session
+    // directory like Go's `tspath.ToRootedFilePath`.
+    let r = call(
+        &s,
+        "parseConfigFileTextToJson",
+        &request("sub/../tsconfig.json", r#"{ "compilerOptions": { "strict": true,, } }"#),
+    );
+    assert_eq!(json_text(get(&r, "config")), r#"{"compilerOptions":{"strict":true}}"#);
+    assert_eq!(get(&r, "error.category"), &Value::Number(1.0));
+    assert_eq!(str_of(get(&r, "error.fileName")), dir.path("tsconfig.json"));
+    // A root value that is not an object: an empty config with TS5092.
+    let r = call(&s, "parseConfigFileTextToJson", &request("/a.json", "[]"));
+    assert_eq!(json_text(get(&r, "config")), "{}");
+    assert_eq!(get(&r, "error.code"), &Value::Number(5092.0));
+    // Empty text: an empty config and no error.
+    let r = call(&s, "parseConfigFileTextToJson", &request("/a.json", ""));
+    assert_eq!(json_text(&r), r#"{"config":{}}"#);
+    // Go's `ToRootedFilePath` panics on an empty name or a URL with a query or fragment, and the server answers
+    // with the recovered panic; tsrs answers with its first line.
+    for (params, panic) in [
+        ("{}".to_string(), "path must not be empty"),
+        (request("", "{}"), "path must not be empty"),
+        (request("file:///a.json?x", "{}"), "path must not contain a URL query or fragment"),
+    ] {
+        let e = call_err(&s, "parseConfigFileTextToJson", &params);
+        assert_eq!(e, format!("panic: {panic}"));
+    }
+    let e = call_err(&s, "parseConfigFileTextToJson", r#"{"fileName":1}"#);
+    assert!(
+        e.starts_with(
+            "api: invalid request: failed to unmarshal *api.ParseConfigFileTextToJsonParams:"
+        ),
+        "{e}"
+    );
+}
+
+#[test]
 fn parse_json_config_file_content_and_command_line() {
     let dir = TempDir::new("json");
     let a = dir.write("a.ts", "let x = 1;");
@@ -219,14 +272,14 @@ fn params_decode_before_lookups_and_ignore_unknown_keys() {
         "getCompletionsAtPosition",
         "getSourceFile",
     ] {
-        let e = call_err(&s, method, r#"{"snapshot":999,"project":"p","file":null}"#);
+        let e = call_err(&s, method, r#"{"snapshot":999,"project":1,"file":null}"#);
         assert!(
             e.starts_with("api: invalid request:")
                 && e.contains("DocumentIdentifier: expected string or object, got null"),
             "{method}: {e}"
         );
         // An absent file is the zero value; the lookup error comes back.
-        let e = call_err(&s, method, r#"{"snapshot":999,"project":"p"}"#);
+        let e = call_err(&s, method, r#"{"snapshot":999,"project":1}"#);
         assert!(e.starts_with("api: client error:"), "{method}: {e}");
     }
     // Unknown keys are ignored (Go): `file` is not a field of these methods.
@@ -254,8 +307,8 @@ fn field_values_match_go_classes() {
     for (method, payload) in [
         ("release", r#"{"snapshot":1e3}"#),
         ("release", r#"{"snapshot":1.0}"#),
-        ("getSourceFileNames", r#"{"snapshot":1E2,"project":"p"}"#),
-        ("getTypesAtPositions", r#"{"snapshot":1,"project":"p","file":"/a.ts","positions":[1e1]}"#),
+        ("getSourceFileNames", r#"{"snapshot":1E2,"project":1}"#),
+        ("getTypesAtPositions", r#"{"snapshot":1,"project":1,"file":"/a.ts","positions":[1e1]}"#),
     ] {
         let e = call_err(&s, method, payload);
         assert!(
@@ -270,7 +323,7 @@ fn field_values_match_go_classes() {
         ("release", r#"{"snapshot":18446744073709551616}"#),
         (
             "getTypesAtPositions",
-            r#"{"snapshot":1,"project":"p","file":"/a.ts","positions":[4294967296]}"#,
+            r#"{"snapshot":1,"project":1,"file":"/a.ts","positions":[4294967296]}"#,
         ),
     ] {
         let e = call_err(&s, method, payload);
@@ -281,8 +334,8 @@ fn field_values_match_go_classes() {
     }
     // Array element kinds are part of decoding: no lookup, no per-item batch error.
     for (method, payload) in [
-        ("getSymbolsAtLocations", r#"{"snapshot":0,"project":"p","locations":[1]}"#),
-        ("getTypesAtPositions", r#"{"snapshot":0,"project":"p","file":"/a.ts","positions":["x"]}"#),
+        ("getSymbolsAtLocations", r#"{"snapshot":0,"project":1,"locations":[1]}"#),
+        ("getTypesAtPositions", r#"{"snapshot":0,"project":1,"file":"/a.ts","positions":["x"]}"#),
         ("batchRequests", r#"{"requests":[1]}"#),
     ] {
         let e = call_err(&s, method, payload);
@@ -381,7 +434,7 @@ fn nested_integer_literals_are_exact_and_checked() {
     }
     // Nested wrong kinds inside arrays of structs.
     let e =
-        call_err(&s, "getTypesOfSymbols", r#"{"snapshot":1,"project":"p","symbols":[{"id":1e3}]}"#);
+        call_err(&s, "getTypesOfSymbols", r#"{"snapshot":1,"project":1,"symbols":[{"id":1e3}]}"#);
     assert!(e.starts_with("api: invalid request: failed to unmarshal"), "{e}");
 }
 
@@ -506,11 +559,11 @@ fn external_struct_decoding_matches_go_classes() {
             r#"{{"createPrograms":[{{"rootFiles":[{f}],"compilerOptions":{{}},"options":{{"projectReferences":[{{"path":"/nonexistent/q"}}]}}}}]}}"#
         ),
     );
-    let project = str_of(get(&r, "projects.0.id")).to_string();
+    let project = num_of(get(&r, "projects.0.handle"));
     let d = call(
         &s,
         "getProgramDiagnostics",
-        &format!(r#"{{"snapshot":{},"project":{}}}"#, snapshot(&r), quote(&project)),
+        &format!(r#"{{"snapshot":{},"project":{project}}}"#, snapshot(&r)),
     );
     assert!(
         tsrs_core::json::marshal(&d).unwrap().contains("not found"),
@@ -569,11 +622,10 @@ fn unknown_enum_values_and_go_int_options_match_go() {
         tsrs_core::json::Value::Number(n) => *n as u64,
         _ => unreachable!(),
     };
-    let diags = raw(
-        "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap},"project":"/dev/null/synthetic/1"}}"#),
-    )
-    .unwrap();
+    let project = project_handle(&s, snap, "/dev/null/synthetic/1");
+    let diags =
+        raw("getSemanticDiagnostics", &format!(r#"{{"snapshot":{snap},"project":{project}}}"#))
+            .unwrap();
     assert!(diags.contains("\"code\":7026") && !diags.contains("\"code\":17004"), "{diags}");
     assert!(json_text(&r).contains("\"jsx\":12345"));
     // moduleResolution with no named kind: an import-free program works as in Go; resolving a module is where
@@ -614,12 +666,10 @@ fn unknown_enum_values_and_go_int_options_match_go() {
             tsrs_core::json::Value::Number(n) => *n as u64,
             _ => unreachable!(),
         };
+        let project = project_handle(&s, snap, "/dev/null/synthetic/1");
         assert_eq!(
-            raw(
-                "getSemanticDiagnostics",
-                &format!(r#"{{"snapshot":{snap},"project":"/dev/null/synthetic/1"}}"#)
-            )
-            .unwrap(),
+            raw("getSemanticDiagnostics", &format!(r#"{{"snapshot":{snap},"project":{project}}}"#))
+                .unwrap(),
             "[]"
         );
         raw(

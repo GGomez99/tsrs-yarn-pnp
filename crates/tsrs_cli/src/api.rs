@@ -48,10 +48,12 @@ pub fn parse_api_flags(args: &[String]) -> Result<ApiFlags, ()> {
     );
     flags.bool("runExternalCode", "allow projects to execute configured external plugins");
     flags.parse(args)?;
-    // Go defaults: cwd = os.Getwd(), useCaseSensitiveFileNames = the OS filesystem's sensitivity.
+    // Go defaults: cwd = getCurrentDirectory(), useCaseSensitiveFileNames = the OS filesystem's sensitivity.
     let cwd = match flags.string_value("cwd") {
         c if !c.is_empty() => c,
-        _ => osvfs::getwd().map(|d| d.replace('\\', "/")).map_err(|_| ())?,
+        _ => crate::platform::get_current_directory()
+            .map(|d| d.replace('\\', "/"))
+            .map_err(|_| ())?,
     };
     let case_sensitive = flags.bool_value("useCaseSensitiveFileNames");
     let callbacks = flags.string_value("callbacks");
@@ -105,7 +107,7 @@ pub fn run_api(args: &[String]) -> i32 {
     }
     let mut options = transport::ServeOptions::new(flags.is_async);
     options.collect_timing = flags.timing;
-    // signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM); main started catching the signals.
+    // notifyContext(ctx, os.Interrupt, syscall.SIGTERM) cancels the server's context; serve takes it as a token.
     let shutdown = options.shutdown.clone();
     crate::signals::on_interrupt(move || shutdown.cancel());
     let pipe = (!flags.pipe_path.is_empty()).then(|| std::path::PathBuf::from(&flags.pipe_path));

@@ -77,7 +77,7 @@ const TAG_ARRAY_TO_SINGLE: usize = 5;
 const TAG_RARE: usize = 6;
 const LEN_SHIFT: u32 = 48;
 /// Set on a mapper that may be used after the call that created it returns: one stored in a type, signature, symbol
-/// link, lazy member table, node builder context or inference context, or reachable from such a mapper (children of
+/// link, member layout state, node builder context or inference context, or reachable from such a mapper (children of
 /// merged / composite mappers, the context of an inference mapper). Mappers without it are dead once their creator
 /// is done with them and may be recycled there.
 #[cfg(target_pointer_width = "64")]
@@ -302,7 +302,26 @@ impl TypeMapper {
         self.second.set(self.second.get() | ESCAPED);
     }
 
+    /// Maps `t`. The simple and array mappers (most calls) are mapped inline: they call nothing, so they need no
+    /// stack frame, and the other kinds go to `map_other`.
+    #[inline]
     pub(crate) fn map(&self, c: &mut Checker, t: P<Type>) -> P<Type> {
+        if matches!(self.first & TAG_MASK, TAG_SIMPLE | TAG_ARRAY) {
+            match self.data() {
+                TypeMapperData::Simple { source, target } => {
+                    return if t == source { target } else { t };
+                }
+                TypeMapperData::Array { sources, targets } => {
+                    return sources.iter().position(|&s| s == t).map_or(t, |i| targets[i]);
+                }
+                _ => {}
+            }
+        }
+        self.map_other(c, t)
+    }
+
+    #[inline(never)]
+    fn map_other(&self, c: &mut Checker, t: P<Type>) -> P<Type> {
         let mut ordered = false;
         match self.data_with_array_order(&mut ordered) {
             TypeMapperData::Simple { source, target } => {

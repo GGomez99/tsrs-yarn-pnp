@@ -91,9 +91,10 @@ fn get_instantiated_type_part(
                 ObjectFlags::Anonymous | ObjectFlags::InstantiationExpressionType,
                 Some(symbol),
             );
+            let members = c.get_members(t);
             c.set_structured_type_members(
                 result,
-                resolved.members(),
+                members,
                 &call_signatures,
                 &construct_signatures,
                 resolved.index_infos(),
@@ -1347,12 +1348,12 @@ impl Checker {
 
     // checker.go:11639
     pub(crate) fn get_control_flow_container(node: P<Node>) -> Option<P<Node>> {
-        ast::find_ancestor(node.parent(), |node| {
-            ast::is_function_like(node)
-                && ast::get_immediately_invoked_function_expression(node).is_none()
-                || ast::is_module_block(node)
-                || ast::is_source_file(node)
-                || ast::is_property_declaration(node)
+        ast::find_ancestor(node.parent(), |node| match node.kind() {
+            Kind::ModuleBlock | Kind::SourceFile | Kind::PropertyDeclaration => true,
+            kind => {
+                ast::is_function_like_kind(kind)
+                    && ast::get_immediately_invoked_function_expression(node).is_none()
+            }
         })
     }
 

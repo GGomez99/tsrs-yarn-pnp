@@ -63,8 +63,12 @@ fn resolve_module_name_standalone_and_static() {
         ),
     );
     let snap = json::marshal(get(&r, "snapshot")).unwrap();
-    let project = str_of(get(&r, "operation.createdPrograms.0")).to_string();
-    let sp = format!("\"snapshot\":{snap},\"project\":{}", quote(&project));
+    let project = project_handle(
+        &s,
+        num_of(get(&r, "snapshot")),
+        str_of(get(&r, "operation.createdPrograms.0")),
+    );
+    let sp = format!("\"snapshot\":{snap},\"project\":{project}");
     let names = call(&s, "getSourceFileNames", &format!("{{{sp}}}"));
     assert!(json::marshal(&names).unwrap().contains(&alias));
     let d = call(&s, "getSemanticDiagnostics", &format!("{{{sp},\"files\":[{}]}}", quote(&main)));
@@ -144,15 +148,15 @@ fn custom_module_resolutions_skip_disk_layout_import_diagnostics() {
         ),
     );
     let snapshot = json::marshal(get(&response, "snapshot")).unwrap();
-    let project = str_of(get(&response, "operation.createdPrograms.0"));
+    let project = project_handle(
+        &s,
+        num_of(get(&response, "snapshot")),
+        str_of(get(&response, "operation.createdPrograms.0")),
+    );
     let diagnostics = call(
         &s,
         "getSemanticDiagnostics",
-        &format!(
-            r#"{{"snapshot":{snapshot},"project":{},"files":[{}]}}"#,
-            quote(project),
-            quote(&root)
-        ),
+        &format!(r#"{{"snapshot":{snapshot},"project":{},"files":[{}]}}"#, project, quote(&root)),
     );
     assert_eq!(diagnostics, Value::Array(vec![]), "{}", json::marshal(&diagnostics).unwrap());
     let calls = conn.calls.lock().unwrap();
@@ -183,12 +187,13 @@ fn callback_module_resolver_calls_client() {
     s.set_connection(Arc::<FakeConn>::clone(&conn));
     let r = call(&s, "createSnapshot", &req);
     let snap = json::marshal(get(&r, "snapshot")).unwrap();
-    let project = str_of(get(&r, "operation.createdPrograms.0")).to_string();
-    let names = call(
+    let project = project_handle(
         &s,
-        "getSourceFileNames",
-        &format!("{{\"snapshot\":{snap},\"project\":{}}}", quote(&project)),
+        num_of(get(&r, "snapshot")),
+        str_of(get(&r, "operation.createdPrograms.0")),
     );
+    let names =
+        call(&s, "getSourceFileNames", &format!("{{\"snapshot\":{snap},\"project\":{project}}}"));
     assert!(json::marshal(&names).unwrap().contains(&target));
     let calls = conn.calls.lock().unwrap().clone();
     let cb =
@@ -208,4 +213,70 @@ fn callback_module_resolver_calls_client() {
     assert_eq!(str_of(get(&r, "resolvedModule.resolvedFileName")), target);
     let last = conn.calls.lock().unwrap().last().unwrap().1.clone();
     assert!(last.contains(&format!("\"snapshot\":{snap}")), "{last}");
+}
+
+// session_module_resolution_test.go:69. A resolver created for a config resolves with that config's content mapper
+// extensions; one without a config uses the union of the snapshot's.
+#[test]
+fn content_mapper_module_resolver_project_context() {
+    let dir = TempDir::new("mr-cm");
+    let a = dir.write(
+        "a/tsconfig.json",
+        r#"{
+			"files": ["a.ts"], "compilerOptions": {"noLib": true},
+			"contentMappers": [{"package": "mapper", "extensions": [".blob.toml"], "include": ["../b"]}]
+		}"#,
+    );
+    let b = dir.write(
+        "b/tsconfig.json",
+        r#"{
+			"files": ["b.ts"], "compilerOptions": {"noLib": true},
+			"contentMappers": [{"package": "mapper", "extensions": [".toml"]}]
+		}"#,
+    );
+    dir.write("a/a.ts", "export {};");
+    dir.write("b/b.ts", "export {};");
+    dir.write("b/x.blob.toml", "");
+    dir.write("c/x.blob.toml", "");
+    dir.write(
+        "node_modules/mapper/package.json",
+        r#"{
+			"name": "mapper", "typescript": {"contentMapper": {"exec": ["run"]}}
+		}"#,
+    );
+    let fs: Arc<dyn tsrs_vfs::FS> = Arc::new(tsrs_vfs::bundled::wrap_fs(tsrs_vfs::osvfs::fs()));
+    let s = tsrs_api::Session::new(tsrs_api::SessionOptions {
+        cwd: dir.dir(),
+        default_library_path: tsrs_vfs::bundled::lib_path(),
+        fs,
+        binary_responses: false,
+        run_external_code: true,
+        content_mapper_spawner: None,
+    });
+    let r =
+        call(&s, "createSnapshot", &format!(r#"{{"openProjects":[{},{}]}}"#, quote(&a), quote(&b)));
+    let snap = json::marshal(get(&r, "snapshot")).unwrap();
+    for (config_path, directory, extension) in
+        [(b, dir.path("b"), ".toml"), (String::new(), dir.path("c"), ".blob.toml")]
+    {
+        let resolver = call(
+            &s,
+            "createModuleResolver",
+            &format!(
+                r#"{{"compilerOptions":{{"configFilePath":{},"module":200,"moduleResolution":100}}}}"#,
+                quote(&config_path)
+            ),
+        );
+        let result = call(
+            &s,
+            "resolveModuleName",
+            &format!(
+                r#"{{"snapshot":{snap},"resolver":{},"moduleName":"./x.blob.toml","containingDirectory":{}}}"#,
+                json::marshal(&resolver).unwrap(),
+                quote(&directory)
+            ),
+        );
+        assert_ne!(get(&result, "resolvedModule"), &Value::Null, "{directory}");
+        assert_eq!(str_of(get(&result, "resolvedModule.extension")), extension, "{directory}");
+    }
 }

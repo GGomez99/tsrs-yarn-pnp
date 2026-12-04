@@ -7,7 +7,7 @@
 //   away, so a `release` racing with a query never frees regions the query is still reading.
 // - Programs, source files, symbols and types are region-owned (`P<T>` / `&'static`): they may only be
 //   reached through a live `SnapshotData` and are never exposed as addresses. Wire handles are the
-//   pinned Go IDs (snapshot ids, project ids, symbol/type/signature ids, node handles).
+//   pinned Go IDs (snapshot ids, project handles, symbol/type/signature ids, node handles).
 
 use rustc_hash::FxHashMap;
 use std::sync::Weak;
@@ -18,7 +18,8 @@ use tsrs_api_transport::strictjson::DecodeError;
 use tsrs_compiler::Program;
 use tsrs_core::context::Context;
 use tsrs_core::json::{self, JsonMap, Value};
-use tsrs_project::{ID as ProjectID, Snapshot, SnapshotHost};
+use tsrs_project::dirty::Shared;
+use tsrs_project::{Handle as ProjectHandle, Project, Snapshot, SnapshotHost};
 use tsrs_vfs::FS;
 
 use crate::checker::{self, CheckerSnapshotState};
@@ -88,14 +89,18 @@ impl Drop for SnapshotData {
 }
 
 impl SnapshotData {
-    /// Go `snapshotData.getProject` / `getProgram`.
-    pub fn get_program(&self, project: &ProjectID) -> ApiResult<&'static Program> {
-        let proj = self
-            .snapshot
-            .project_collection
-            .get_project(project)
-            .ok_or_else(|| ApiError::client(format!("project {} not found", project.0)))?;
+    /// Go `snapshotData.getProgram`.
+    pub fn get_program(&self, project_handle: ProjectHandle) -> ApiResult<&'static Program> {
+        let proj = self.get_project(project_handle)?;
         proj.get_program().ok_or_else(|| ApiError::client("project has no program"))
+    }
+
+    /// Go `snapshotData.getProject`.
+    pub fn get_project(&self, project_handle: ProjectHandle) -> ApiResult<Shared<Project>> {
+        self.snapshot
+            .project_collection
+            .get_project_by_handle(project_handle)
+            .ok_or_else(|| ApiError::client(format!("project {} not found", project_handle.0)))
     }
 }
 
@@ -165,6 +170,8 @@ impl Session {
                 telemetry_enabled: false,
                 push_diagnostics_enabled: false,
                 run_external_code: options.run_external_code,
+                initial_workspace_roots: None,
+                initial_workspace_folders: Vec::new(),
                 debounce_delay: std::time::Duration::ZERO,
                 checker_pool_options: tsrs_project::CheckerPoolOptions::default(),
             }),
@@ -474,9 +481,11 @@ impl Session {
         let go_type = crate::methods::params_type(method);
         let typed = |e: ApiError| match (e.kind.clone(), go_type) {
             // Field-level decode errors are Go unmarshal errors of the params struct (the exact jsontext wording
-            // for nested type mismatches is not reproduced).
+            // for nested type mismatches is not reproduced). Go's invalid number literal value comes from the
+            // handler, after the params decoded, so it keeps its own wording.
             (crate::handler::ErrorKind::InvalidRequest, Some(t))
-                if !e.message.starts_with("failed to unmarshal") =>
+                if !e.message.starts_with("failed to unmarshal")
+                    && !e.message.starts_with(checker::json::INVALID_NUMBER_LITERAL_VALUE) =>
             {
                 ApiError::invalid_request(format!(
                     "failed to unmarshal *api.{t}: json: {}",
@@ -535,6 +544,9 @@ impl Session {
             // value (owned JSON) is built.
             "parseCommandLine" => scratch(|| self.handle_parse_command_line(p))?,
             "readConfigFile" => scratch(|| self.handle_read_config_file(p))?,
+            "parseConfigFileTextToJson" => {
+                scratch(|| self.handle_parse_config_file_text_to_json(p))?
+            }
             "parseJsonConfigFileContent" => {
                 scratch(|| self.handle_parse_json_config_file_content(p))?
             }

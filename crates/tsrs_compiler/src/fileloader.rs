@@ -23,8 +23,10 @@ use tsrs_module::{
 use tsrs_spanmap::MappingErrorKind;
 use tsrs_tsoptions as tsoptions;
 
-use crate::file_include::{AutomaticTypeDirectiveFileData, FileIncludeKind, FileIncludeReason};
-use crate::filesparser::{FilesParser, ParseTask, ResolvedRef, TaskId};
+use crate::file_include::{
+    AutomaticTypeDirectiveFileData, FileIncludeKind, FileIncludeReason, SyntheticImportKind,
+};
+use crate::filesparser::{FilesParser, ParseTask, ResolvedRef, TaskId, package_id_ref};
 use crate::host::CompilerHost;
 use crate::includeprocessor::FileIncludeData;
 use crate::processing_diagnostic::{IncludeExplainingDiagnostic, ProcessingDiagnostic};
@@ -235,6 +237,7 @@ pub(crate) fn process_all_program_files(
         project_name: opts.project_name.clone(),
         extra_extensions: content_mapper_extensions.clone(),
         package_json_cache: None,
+        shared_module_resolution_cache: None,
     };
     let resolver: Box<dyn Resolver> = match &opts.create_module_resolver {
         Some(create) => create(resolver_options),
@@ -297,7 +300,7 @@ pub(crate) fn process_all_program_files(
         (abs_path, looked_up, path)
     };
     let looked_up: Vec<(String, (String, Option<SourceFileFromReferenceDiagnostic>), Path)> =
-        if single_threaded {
+        if single_threaded || root_files.len() < opts.min_parallel_round_files {
             root_files.iter().enumerate().map(lookup).collect()
         } else {
             use rayon::prelude::*;
@@ -503,7 +506,7 @@ impl FileLoader {
                     increase_depth: resolved.is_external_library_import,
                     elide_on_depth: false,
                     include_reason: P::new(reason),
-                    package_id: resolved.package_id,
+                    package_id: package_id_ref(&resolved.get().package_id),
                 });
             } else {
                 let mut reason =
@@ -580,7 +583,6 @@ impl FileLoader {
         SourceFileParser {
             opts: &self.opts,
             host: &*self.host,
-            content_mapper_extensions: &self.content_mapper_extensions,
             content_mapper_mu: &self.content_mapper_mu,
         }
     }
@@ -593,7 +595,6 @@ impl FileLoader {
 pub struct SourceFileParser<'a> {
     opts: &'a ProgramConfig,
     host: &'a dyn CompilerHost,
-    content_mapper_extensions: &'a [String],
     content_mapper_mu: &'a Mutex<ContentMapperBookkeeping>,
 }
 
@@ -603,10 +604,7 @@ impl SourceFileParser<'_> {
         &self,
         parse_options: SourceFileParseOptions,
     ) -> Option<P<SourceFile>> {
-        if tspath::file_extension_is_one_of(
-            &parse_options.file_name,
-            &str_slice(self.content_mapper_extensions),
-        ) {
+        if self.opts.config.get_content_mapper_for_file_name(&parse_options.file_name).is_some() {
             return self.parse_content_mapped_file(parse_options);
         }
         self.host.get_source_file(parse_options)
@@ -1171,7 +1169,7 @@ pub(crate) struct PreparedSubTask {
     include_reason: P<FileIncludeReason>,
     increase_depth: bool,
     pub(crate) elide_on_depth: bool,
-    package_id: tsrs_module::PackageId,
+    package_id: Option<&'static tsrs_module::PackageId>,
 }
 
 // The parts of the file loader that the parallel prefetch reads (the loader itself is not Sync).
@@ -1212,7 +1210,6 @@ impl PrefetchContext<'_> {
         SourceFileParser {
             opts: self.opts,
             host: self.host,
-            content_mapper_extensions: self.content_mapper_extensions,
             content_mapper_mu: self.content_mapper_mu,
         }
     }
@@ -1288,8 +1285,12 @@ pub(crate) fn prefetch_resolutions(
                 imports.push(None);
                 continue;
             }
-            let mode =
-                get_mode_for_usage_location(file.file_name(), meta, entry, Some(&options_for_file));
+            let mode = get_mode_for_usage_location(
+                get_module_format_file_name(file),
+                meta,
+                entry,
+                Some(&options_for_file),
+            );
             // A module declared in this file resolves locally, even if a package with the same name exists.
             if file.ambient_module_names().contains(&module_name) {
                 let resolved_module = P::new(ResolvedModule::default());
@@ -1341,11 +1342,11 @@ pub(crate) fn prefetch_resolutions(
                         FileIncludeKind::Import,
                         reason_path,
                         Some(import_index),
-                        None,
+                        SyntheticImportKind::None,
                     );
                     prepared = Some(prepare_sub_task(
                         ctx,
-                        resolved,
+                        *resolved,
                         include_reason,
                         is_js_file_from_node_modules,
                     ));
@@ -1366,7 +1367,7 @@ pub(crate) fn prefetch_resolutions(
 // The sub task for a resolved import (what `add_sub_task_normalized` builds), from the tasks known before the round.
 fn prepare_sub_task(
     ctx: &PrefetchContext,
-    resolved: &ResolvedModule,
+    resolved: P<ResolvedModule>,
     include_reason: P<FileIncludeReason>,
     elide_on_depth: bool,
 ) -> PreparedSubTask {
@@ -1395,7 +1396,7 @@ fn prepare_sub_task(
         include_reason,
         increase_depth: resolved.is_external_library_import,
         elide_on_depth,
-        package_id: resolved.package_id,
+        package_id: package_id_ref(&resolved.get().package_id),
     }
 }
 
@@ -1420,7 +1421,7 @@ impl FileLoader {
             FileIncludeKind::ReferenceFile,
             tsrs_core::alloc_str(containing_path.as_str()),
             Some(index),
-            None,
+            SyntheticImportKind::None,
         );
 
         let (resolved_file_name, diagnostic) = match prefetched {
@@ -1454,7 +1455,7 @@ impl FileLoader {
             increase_depth: false,
             elide_on_depth: false,
             include_reason,
-            package_id: tsrs_module::PackageId::default(),
+            package_id: None,
         })
     }
 
@@ -1507,7 +1508,7 @@ impl FileLoader {
                 FileIncludeKind::TypeReferenceDirective,
                 task_path,
                 Some(index),
-                None,
+                SyntheticImportKind::None,
             );
             type_resolutions_trace.extend(trace);
 
@@ -1519,7 +1520,7 @@ impl FileLoader {
                         increase_depth: resolved.is_external_library_import,
                         elide_on_depth: false,
                         include_reason,
-                        package_id: resolved.package_id,
+                        package_id: package_id_ref(&resolved.get().package_id),
                     },
                     None,
                 );
@@ -1647,7 +1648,7 @@ impl FileLoader {
                     (prefetched.resolution, prefetched.mode, Some(prefetched.prepared))
                 } else {
                     let mode = get_mode_for_usage_location(
-                        file.file_name(),
+                        get_module_format_file_name(file),
                         meta.as_ref().expect("metadata"),
                         entry,
                         Some(&options_for_file),
@@ -1709,11 +1710,21 @@ impl FileLoader {
                         &resolved_module,
                     );
                     if should_add_file {
+                        let mut synthetic = SyntheticImportKind::None;
+                        if import_index.is_none() {
+                            synthetic = if self.tasks[t].data().import_helpers_import_specifier
+                                == Some(entry)
+                            {
+                                SyntheticImportKind::Helpers
+                            } else {
+                                SyntheticImportKind::JSXRuntime
+                            };
+                        }
                         let include_reason = FileIncludeReason::new_referenced(
                             FileIncludeKind::Import,
                             self.tasks[t].reason_path(),
                             import_index,
-                            if import_index.is_none() { Some(entry) } else { None },
+                            synthetic,
                         );
                         self.add_sub_task_normalized(
                             t,
@@ -1722,7 +1733,7 @@ impl FileLoader {
                                 increase_depth: resolved_module.is_external_library_import,
                                 elide_on_depth: is_js_file_from_node_modules,
                                 include_reason,
-                                package_id: resolved_module.package_id,
+                                package_id: package_id_ref(&resolved_module.get().package_id),
                             },
                             None,
                             None,
@@ -1874,19 +1885,17 @@ impl FileLoader {
     }
 }
 
-// fileloader.go:641 createSyntheticImport.
+// fileloader.go newSyntheticImport
 pub(crate) fn new_synthetic_import(
     factory: &NodeFactory,
     text: &str,
     file: P<SourceFile>,
 ) -> P<Node> {
-    let external_helpers_module_reference =
-        factory.new_string_literal(tsrs_core::alloc_str(text), TokenFlags::None);
-    let import_decl =
-        factory.new_import_declaration(None, None, external_helpers_module_reference, None);
-    external_helpers_module_reference.set_parent(Some(import_decl));
+    let module_reference = factory.new_string_literal(tsrs_core::alloc_str(text), TokenFlags::None);
+    let import_decl = factory.new_import_declaration(None, None, module_reference, None);
+    module_reference.set_parent(Some(import_decl));
     import_decl.set_parent(Some(file.as_node()));
-    external_helpers_module_reference
+    module_reference
 }
 
 // The part of resolveImportsAndModuleAugmentations that decides whether the file a resolved import names is added
@@ -2046,7 +2055,7 @@ fn supported_extensions_display(supported_extensions: &[Vec<String>]) -> String 
     format!("'{}'", flat.join("', '"))
 }
 
-const EXTERNAL_HELPERS_MODULE_NAME_TEXT: &str = "tslib"; // TODO(jakebailey): dedupe
+pub(crate) const EXTERNAL_HELPERS_MODULE_NAME_TEXT: &str = "tslib"; // TODO(jakebailey): dedupe
 
 fn get_library_name_from_lib_file_name(lib_file_name: &str) -> String {
     // Support resolving to lib.dom.d.ts -> @typescript/lib-dom, and
@@ -2093,10 +2102,19 @@ fn get_mode_for_type_reference_directive_in_file(
     options: &CompilerOptions,
 ) -> ResolutionMode {
     if ref_.resolution_mode == ModuleKind::NONE {
-        get_default_resolution_mode_for_file(file.file_name(), meta, options)
+        get_default_resolution_mode_for_file(get_module_format_file_name(file), meta, options)
     } else {
         ref_.resolution_mode
     }
+}
+
+// fileloader.go:1036 (Go takes any `ast.HasFileName` and checks for a source file; every caller here has one.)
+pub(crate) fn get_module_format_file_name(file: P<SourceFile>) -> &'static str {
+    let virtual_file_name = file.virtual_file_name();
+    if !virtual_file_name.is_empty() {
+        return virtual_file_name;
+    }
+    file.get().file_name()
 }
 
 pub(crate) fn get_default_resolution_mode_for_file(

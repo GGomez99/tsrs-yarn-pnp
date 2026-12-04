@@ -21,11 +21,11 @@ fn setup<'h>(host: &'h dyn CheckerHost, p: &Params) -> CheckerResult<Setup<'h>> 
 // (or batchRequests) recovers it as `panic: <value>\n<stack>`. The checks below reproduce the same
 // failure class and first line (recorded in testdata/go_probe/go_shapes_b85298b6.jsonl) without
 // actually panicking (no stack is attached).
-fn go_panic(message: impl std::fmt::Display) -> CheckerError {
+pub fn go_panic(message: impl std::fmt::Display) -> CheckerError {
     CheckerError { kind: CheckerErrorKind::Internal, message: format!("panic: {message}") }
 }
 
-const GO_NIL_DEREF: &str = "runtime error: invalid memory address or nil pointer dereference";
+pub const GO_NIL_DEREF: &str = "runtime error: invalid memory address or nil pointer dereference";
 
 /// Go's name for the `checker.TypeData` implementation behind a type.
 fn go_type_data_name(tag: TypeDataTag) -> &'static str {
@@ -250,7 +250,7 @@ pub fn resolve_type_symbol_property(
         TypeSymbolProperty::AliasSymbol => t.alias().and_then(|a| a.symbol()),
     };
     match result {
-        Some(symbol) => sd.symbol_response(symbol, &sd.project),
+        Some(symbol) => sd.symbol_response(symbol, sd.project),
         None => Ok(Value::Null),
     }
 }
@@ -301,6 +301,60 @@ pub fn type_op(
         }
     };
     s.opt_type_response(result)
+}
+
+/// Go `handleGetNullableType`.
+pub fn get_nullable_type(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
+    let mut s = setup(host, p)?;
+    let t = s.resolve_type(p.u32("type")?)?;
+    let flags = TypeFlags::from_bits_retain(p.i32("flags")? as u32);
+    let result = s.c().get_nullable_type_exported(t, flags);
+    s.type_response(result)
+}
+
+/// Go `handleGetStringLiteralType`.
+pub fn get_string_literal_type(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
+    let mut s = setup(host, p)?;
+    let t = s.c().get_string_literal_type_exported(p.string("value")?);
+    s.type_response(t)
+}
+
+/// Go `handleGetNumberLiteralType`.
+pub fn get_number_literal_type(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
+    let mut s = setup(host, p)?;
+    let value = super::json::number_literal_value_from_json(p.raw("value"))?;
+    let t = s.c().get_number_literal_type_exported(value);
+    s.type_response(t)
+}
+
+/// Go `handleGetBigIntLiteralType`.
+pub fn get_big_int_literal_type(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
+    let mut s = setup(host, p)?;
+    let t = s.c().get_big_int_literal_type_exported(p.bool("negative")?, p.string("base10Value")?);
+    s.type_response(t)
+}
+
+/// Go `handleGetJsxIntrinsicTagNamesAt` (nil/empty → `[]`, json/v2's encoding of a nil slice).
+pub fn get_jsx_intrinsic_tag_names_at(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
+    let mut s = setup(host, p)?;
+    let node = s.resolve_node(p.string("location")?)?;
+    let props = s.c().get_jsx_intrinsic_tag_names_at(node);
+    if props.is_empty() {
+        return Ok(Value::Array(Vec::new())); // Go nil slice: json/v2 encodes []
+    }
+    s.symbols_response(props)
+}
+
+/// Go `handleGetPrivateIdentifierPropertyOfType`.
+pub fn get_private_identifier_property_of_type(
+    host: &dyn CheckerHost,
+    p: &Params,
+) -> CheckerResult<Value> {
+    let mut s = setup(host, p)?;
+    let t = s.resolve_type(p.u32("type")?)?;
+    let node = s.resolve_node(p.string("location")?)?;
+    let symbol = s.c().get_private_identifier_property_of_type_exported(t, p.string("name")?, node);
+    s.opt_symbol_response(symbol)
 }
 
 #[derive(Clone, Copy)]
@@ -542,12 +596,12 @@ pub fn signature_property(
             Ok(Value::Array(
                 params
                     .iter()
-                    .map(|sym| sd.symbol_response(*sym, &sd.project))
+                    .map(|sym| sd.symbol_response(*sym, sd.project))
                     .collect::<CheckerResult<_>>()?,
             ))
         }
         SignatureProperty::ThisParameter => match sig.this_parameter() {
-            Some(sym) => sd.symbol_response(sym, &sd.project),
+            Some(sym) => sd.symbol_response(sym, sd.project),
             None => Ok(Value::Null),
         },
         SignatureProperty::Target => match sig.target() {
@@ -634,6 +688,8 @@ pub enum Intrinsic {
     BigInt,
     ESSymbol,
     NonPrimitive,
+    False,
+    True,
 }
 
 pub fn get_intrinsic_type(
@@ -656,6 +712,8 @@ pub fn get_intrinsic_type(
         Intrinsic::BigInt => c.get_big_int_type(),
         Intrinsic::ESSymbol => c.get_es_symbol_type(),
         Intrinsic::NonPrimitive => c.get_non_primitive_type(),
+        Intrinsic::False => c.get_false_type(),
+        Intrinsic::True => c.get_true_type(),
     };
     s.type_response(t)
 }
@@ -669,7 +727,7 @@ pub fn get_well_known_symbols(host: &dyn CheckerHost, p: &Params) -> CheckerResu
     let mut o = obj();
     for (name, symbol) in [("unknown", unknown), ("undefined", undefined), ("arguments", arguments)]
     {
-        let (id, _) = registry.register_symbol(symbol, &s.sd.project)?;
+        let (id, _) = registry.register_symbol(symbol, s.sd.project)?;
         o.num(name, id as f64);
     }
     Ok(o.build())
@@ -678,9 +736,39 @@ pub fn get_well_known_symbols(host: &dyn CheckerHost, p: &Params) -> CheckerResu
 pub fn get_well_known_signatures(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
     let mut s = setup(host, p)?;
     let unknown = s.c().get_unknown_signature();
-    let id = s.sd.scope.registry.register_signature(&s.sd.project, s.checker_id, unknown)?;
+    let id = s.sd.scope.registry.register_signature(s.sd.project, s.checker_id, unknown)?;
     let mut o = obj();
     o.num("unknown", id as f64);
+    Ok(o.build())
+}
+
+/// Go `handleGetProgramStatistics`: the API checker's counts plus the program's per-file counts.
+pub fn get_program_statistics(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
+    let mut s = setup(host, p)?;
+    let c = s.c();
+    let mut symbol_count = c.symbol_count as usize;
+    let type_count = c.type_count;
+    let instantiation_count = c.total_instantiation_count;
+    let sizes = c.get_relation_cache_sizes();
+    let mut node_count = 0;
+    let mut identifier_count = 0;
+    for file in s.program().get_source_files() {
+        node_count += file.node_count.get();
+        identifier_count += file.identifier_count.get();
+        symbol_count += file.symbol_count.get();
+    }
+    let mut relation_cache_sizes = obj();
+    relation_cache_sizes.num("assignable", sizes.assignable as f64);
+    relation_cache_sizes.num("identity", sizes.identity as f64);
+    relation_cache_sizes.num("subtype", sizes.subtype as f64);
+    relation_cache_sizes.num("strictSubtype", sizes.strict_subtype as f64);
+    let mut o = obj();
+    o.num("nodeCount", node_count as f64);
+    o.num("identifierCount", identifier_count as f64);
+    o.num("symbolCount", symbol_count as f64);
+    o.num("typeCount", f64::from(type_count));
+    o.num("instantiationCount", f64::from(instantiation_count));
+    o.set("relationCacheSizes", relation_cache_sizes.build());
     Ok(o.build())
 }
 
@@ -714,8 +802,8 @@ pub fn type_to_type_node(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Ch
     let enclosing = enclosing(&s, p)?;
     let flags = NodeBuilderFlags::from_bits_retain(p.i32("flags")? as u32);
     match s.c().type_to_type_node(t, enclosing, flags, None) {
-        Some(node) => Ok(CheckerResponse::EncodedNode(host.encode_node(node)?)),
-        None => Ok(CheckerResponse::Json(Value::Null)),
+        Some(node) => Ok(CheckerResponse::EncodedNode(Some(host.encode_node(node)?))),
+        None => Ok(CheckerResponse::EncodedNode(None)),
     }
 }
 
@@ -734,7 +822,7 @@ pub fn signature_to_signature_declaration(
     let kind = Kind::from_i16(kind as i16);
     let flags = NodeBuilderFlags::from_bits_retain(p.i32("flags")? as u32);
     match s.c().signature_to_signature_declaration(sig, kind, enclosing, flags) {
-        Some(node) => Ok(CheckerResponse::EncodedNode(host.encode_node(node)?)),
-        None => Ok(CheckerResponse::Json(Value::Null)),
+        Some(node) => Ok(CheckerResponse::EncodedNode(Some(host.encode_node(node)?))),
+        None => Ok(CheckerResponse::EncodedNode(None)),
     }
 }

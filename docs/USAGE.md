@@ -40,18 +40,19 @@ preserves this upstream behavior; see the [known cases](../notes/open-history-de
 
 | Setting | Default | Fast preset |
 | --- | --- | --- |
-| Checker count | 4, capped by file count | Adapts to CPU and project size, up to 32; `--build` keeps 4 per project |
+| Checker count | 4, capped by file count | Adapts to CPU and project size, up to 32; `--build` gives each project one checker per 32 checked files, at least one per 8 cores (1–4) |
+| `--build` builders | 4 | The core count up to 8 or a quarter of the cores, whichever is greater, from 4 to 16 |
 | Scheduling | Go's file assignment and visit order | Directory locality, work stealing, and file splitting/module affinity when eligible |
 | Checker history | Go's behavior | Canonical handling of selected history-dependent cases |
-| Additional checker caches | Union-front, indexed-access and inference-walk caches off | Those three caches on |
-| Type members | Eager | Lazy resolution and instantiation, including tuples, conditional/inference mappers and property-cache optimizations |
+| Additional checker caches | Union-front, indexed-access and inference-walk caches off; key-property search and contextual-type lookups instantiate as tsgo does | Those three caches on; skips the instantiations of subtype reduction's key-property search and of a repeated contextual-type lookup, which can leave a statement under the TS2589 limit where tsgo reports it |
+| Type members | The reference's member layouts: class, interface and tuple members are instantiated on first use | The same, plus lazy `keyof` mapped-type members and shortcuts for conditional/inference mappers and tuple literal indexes |
 | Declaration parsing | Eager | Lazy `.d.ts` member parsing in batch/incremental compilation and non-watch builds when declaration checking is skipped |
 | Finished leaf files | Retained | Freed on eligible non-incremental, non-watch `--noEmit` runs |
 
 The preset keeps compiler options such as `strict`, `skipLibCheck` and `noCheck` as configured. Lazy declaration
 parsing requires `skipLibCheck` or `noCheck`; in build mode every built project must qualify. Memory targets and
-persistent cost caches require their own size or path. Experimental shared type graphs and the
-`TSRS_LAZY_HAS_PROP` optimization remain off; see [internal switches](DEBUGGING.md#fast-mode-and-reference-defaults).
+persistent cost caches require their own size or path. Experimental shared type graphs remain off; see
+[internal switches](DEBUGGING.md#fast-mode-and-reference-defaults).
 
 Leaf freeing requires a Unix build with compressed pointers, canonical history, and a non-incremental,
 non-watch `--noEmit` run without declaration output or `--explainFiles`. By default, the checker upper bound
@@ -72,7 +73,9 @@ enable it. `TSRS_FREE_LEAVES=1` bypasses that count limit only. See the
 - Type, symbol and instantiation counters reflect different work. Work stealing can make counters vary between
   runs even when diagnostics match.
 - Changing checker history or lazy-member settings rejects incompatible `.tsbuildinfo` caches. Switching the
-  preset on or off can therefore require a fresh check on the next incremental compilation or build.
+  preset on or off can therefore require a fresh check on the next incremental compilation or build. Upgrading tsrs,
+  or switching to a build from another commit, does the same in every mode: a `.tsbuildinfo` written by another tsrs
+  build, or by tsgo, is checked again, as tsgo does after a TypeScript upgrade.
 
 ### Precedence and scope
 
@@ -89,7 +92,7 @@ enabled. Individual feature environment overrides still apply.
 ```sh
 TSRS_FAST=1 pnpm exec tsrs -p .                 # enable the preset
 TSRS_FAST=1 pnpm exec tsrs -p . --fast false    # disable the environment preset
-pnpm exec tsrs -p . --fast --noLazyMembers     # fast preset with eager type members
+pnpm exec tsrs -p . --fast --noLazyMembers     # fast preset without its lazy-member shortcuts
 ```
 
 Individual feature flags and their environment overrides take precedence over the preset, regardless of where
@@ -112,8 +115,10 @@ Alongside the supported `tsc` flags, tsrs offers these controls:
   tsrs replaces its largest checker with a fresh one, trading CPU for memory. The diagnostics are the same.
 - `--checkerAssignment go` selects the default tsgo file assignment and checker history; `locality` opts into static
   locality assignment and canonical history. Explicit assignments disable work stealing.
-- `--lazyMembers` opts into lazy checker optimizations alone; `--noLazyMembers` disables them even in fast mode.
-  `TSRS_LAZY_MEMBERS=1` / `0` provides the environment equivalent; the explicit CLI flags win.
+- `--lazyMembers` opts into the fast preset's lazy-member shortcuts alone (lazy `keyof` mapped-type members and the
+  conditional-mapper, inference-mapper and tuple literal-index shortcuts); `--noLazyMembers` disables
+  them even in fast mode. `TSRS_LAZY_MEMBERS=1` / `0` provides the environment equivalent; the explicit CLI flags win.
+  Class, interface and tuple members use the reference's lazy member layouts with either setting.
 - `TSRS_LAZY_DTS=1` enables lazy declaration parsing in eligible modes; `TSRS_LAZY_DTS=0` disables it even in fast
   mode. This is separate from lazy checker members.
 

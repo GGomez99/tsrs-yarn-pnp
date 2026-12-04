@@ -24,7 +24,9 @@ impl Checker {
         {
             let mut visited = n.visited.borrow_mut();
             let len = visited.len();
-            // Keep the pooled scratch-map policy: avoid clearing a formerly large table on every use.
+            // Go's `visited` is a `clearableMap`, which clears in constant time by starting a new generation. This
+            // map clears an empty table in constant time and otherwise rewrites a control byte per bucket, so a table
+            // one deep inference grew is reallocated at its last use's size instead of cleared (notes/cpu-checker.md).
             if visited.capacity() > 64 && visited.capacity() > 4 * len {
                 *visited = FxHashMap::with_capacity_and_hasher(len, rustc_hash::FxBuildHasher);
             } else {
@@ -561,18 +563,18 @@ impl Checker {
         // We stop inferring and report a circularity if we encounter duplicate recursion identities on both
         // the source side and the target side.
         let save_expanding_flags = n.expanding_flags.get();
-        n.source_stack.borrow_mut().push(source);
-        n.target_stack.borrow_mut().push(target);
+        n.source_stack.borrow_mut().push(RelaterStackEntry::new(source));
+        n.target_stack.borrow_mut().push(RelaterStackEntry::new(target));
         // Shared stack borrows: the nesting walk never re-enters inference on this state.
         {
             let source_stack = n.source_stack.borrow();
-            if source_stack.len() >= 2 && self.is_deeply_nested_type(source, &source_stack, 2) {
+            if self.is_deeply_nested_on_stack(source, &source_stack, 2) {
                 n.expanding_flags.set(n.expanding_flags.get() | ExpandingFlags::Source);
             }
         }
         {
             let target_stack = n.target_stack.borrow();
-            if target_stack.len() >= 2 && self.is_deeply_nested_type(target, &target_stack, 2) {
+            if self.is_deeply_nested_on_stack(target, &target_stack, 2) {
                 n.expanding_flags.set(n.expanding_flags.get() | ExpandingFlags::Target);
             }
         }
@@ -1862,6 +1864,13 @@ impl Checker {
         let members = SymbolTable::new();
         let limited_constraint = self.get_limited_constraint(t);
         for prop in self.get_properties_of_type(r_source).iter().copied() {
+            // Private and protected properties are never produced by keyof, so they have no counterpart in a
+            // reverse mapped type. Copying them would surface them as public properties of the inferred type.
+            if get_declaration_modifier_flags_from_symbol(prop)
+                .intersects(ModifierFlags::NonPublicAccessibilityModifier)
+            {
+                continue;
+            }
             // In case of a reverse mapped type with an intersection constraint, if we were able to
             // extract the filtering type literals we skip those properties that are not assignable to them,
             // because the extra properties wouldn't get through the application of the mapped type anyway
