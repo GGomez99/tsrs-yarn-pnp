@@ -64,7 +64,7 @@ impl Session {
         let get = |file: Option<P<SourceFile>>| -> Vec<P<Diagnostic>> {
             match kind {
                 DiagnosticKind::Syntactic => program.get_syntactic_diagnostics(&ctx, file),
-                DiagnosticKind::Bind => program.get_bind_diagnostics(&ctx, file),
+                DiagnosticKind::Bind => program.get_all_bind_diagnostics(&ctx, file),
                 DiagnosticKind::Semantic => program.get_semantic_diagnostics(&ctx, file),
                 DiagnosticKind::Suggestion => program.get_suggestion_diagnostics(&ctx, file),
                 DiagnosticKind::Declaration => program.get_declaration_diagnostics(&ctx, file),

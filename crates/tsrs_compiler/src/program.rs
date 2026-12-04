@@ -1464,12 +1464,35 @@ impl Program {
         ctx: &Context,
         source_file: Option<P<SourceFile>>,
     ) -> Vec<P<Diagnostic>> {
+        self.get_bind_diagnostics_inner(ctx, source_file, false)
+    }
+
+    /// Like `get_bind_diagnostics`, also forcing any lazy declaration member lists on skipped files
+    /// (for explicit API `getBindDiagnostics` queries).
+    pub fn get_all_bind_diagnostics(
+        &self,
+        ctx: &Context,
+        source_file: Option<P<SourceFile>>,
+    ) -> Vec<P<Diagnostic>> {
+        self.get_bind_diagnostics_inner(ctx, source_file, true)
+    }
+
+    fn get_bind_diagnostics_inner(
+        &self,
+        ctx: &Context,
+        source_file: Option<P<SourceFile>>,
+        force_lazy_skipped: bool,
+    ) -> Vec<P<Diagnostic>> {
         match source_file {
             Some(file) => crate::fileregions::bind(file),
             None => self.bind_source_files(),
         }
         self.collect_diagnostics(ctx, source_file, false /*concurrent*/, |_, file| {
-            file.bind_diagnostics().to_vec()
+            if force_lazy_skipped || !self.skip_type_checking(file, false) {
+                bind_diagnostics_of_file(file)
+            } else {
+                file.bind_diagnostics().to_vec()
+            }
         })
     }
 
@@ -2757,7 +2780,7 @@ impl Program {
         }
 
         // Checker creation forces binding, so bind diagnostics will be populated.
-        let mut diags: Vec<P<Diagnostic>> = source_file.bind_diagnostics().to_vec();
+        let mut diags: Vec<P<Diagnostic>> = bind_diagnostics_of_file(source_file);
         diags.extend(file_checker.get_diagnostics_exported(ctx, source_file));
 
         if include_deferred_globals {
@@ -4001,6 +4024,18 @@ fn plain_js_errors() -> &'static FxHashSet<i32> {
         .map(|m| m.code())
         .collect()
     })
+}
+
+fn bind_diagnostics_of_file(file: P<SourceFile>) -> Vec<P<Diagnostic>> {
+    let mut diags = file.bind_diagnostics().to_vec();
+    let lazy_lists = file.lazy_lists.get();
+    if !lazy_lists.is_empty() {
+        for &lazy in lazy_lists {
+            lazy.ensure();
+            diags.extend_from_slice(lazy.bind_diagnostics());
+        }
+    }
+    diags
 }
 
 impl tsoptions::outputpaths::OutputPathsHost for Program {

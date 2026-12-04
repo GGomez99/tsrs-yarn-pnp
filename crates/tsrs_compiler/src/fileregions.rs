@@ -113,12 +113,12 @@ pub fn lazy_dts_allowed() -> bool {
     enabled && !tsrs_core::ptr::shared_check::enabled()
 }
 
-/// Enables lazy declaration parsing for subsequent CLI programs.
+/// Enables lazy declaration parsing for subsequent CLI and API programs.
 ///
 /// Parses and binds declaration-file member lists lazily in every program created from here on, process-wide
-/// (the CLI before `new_program` when no declaration file is type-checked; `TSRS_LAZY_DTS=force` in the test
-/// runner, to check that forcing every list gives the same baselines). Never in the language server or the
-/// API.
+/// (the CLI before `new_program` when no declaration file is type-checked; standalone `--api` sessions when
+/// allowed; `TSRS_LAZY_DTS=force` in the test runner, to check that forcing every list gives the same
+/// baselines). Forced lists allocate in the owning file's region when present.
 pub fn enable_lazy_dts() {
     tsrs_parser::enable_lazy_dts();
     tsrs_binder::enable_lazy_dts();

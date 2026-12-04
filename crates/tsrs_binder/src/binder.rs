@@ -128,6 +128,9 @@ fn bind_lazy_list(record: &LazyNodeList, file: P<SourceFile>, nodes: &'static [P
     let ctx = *record.bind_context().expect("a deferred list's binder state");
     let mut b = Binder::new_for_lazy_list(file, ctx.unreachable_flow);
     b.bind_lazy_members(ctx, nodes, false);
+    if !b.bind_diagnostics.is_empty() {
+        record.set_bind_diagnostics(tsrs_core::alloc_slice(&b.bind_diagnostics));
+    }
 }
 
 fn new_flow_node_value(
