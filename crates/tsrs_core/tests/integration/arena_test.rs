@@ -363,13 +363,17 @@ fn long_lived_regions_in_large_slabs_do_not_keep_freed_slabs() {
     );
 }
 
-/// Entering an owning region via `enter_owner` while inside a scratch region must pause that scratch
-/// region so `escape_scratch` / `escape_for_diagnostic` keep allocations inside the owning region
-/// instead of escaping to the enclosing scratch's root.
+/// Entering an owner via `enter_owner` while inside a scratch region must pause that scratch
+/// region for both Region-owned and ThreadArena-owned objects so `escape_scratch`,
+/// `escape_for_diagnostic`, and `P::new_scratch` stay inside the owner instead of landing in the
+/// enclosing scratch region or its outer root.
 #[test]
 fn enter_owner_pauses_enclosing_scratch() {
-    use tsrs_core::arena::{Region, enter_owner, escape_for_diagnostic, escape_scratch};
+    use tsrs_core::arena::{
+        Region, enter_owner, escape_for_diagnostic, escape_scratch, scratch_contains,
+    };
 
+    let thread_owner = P::new(7u64);
     let owner_region = Region::new(4096);
     let owner = {
         let _s = owner_region.enter();
@@ -377,10 +381,18 @@ fn enter_owner_pauses_enclosing_scratch() {
     };
     let outer_region = Region::new(4096);
     let scratch_region = Region::new_scratch(4096);
-    let (in_owner_esc, in_owner_diag, after_owner_esc) = {
+    let (
+        in_owner_esc,
+        in_owner_diag,
+        in_owner_scratch,
+        in_thread_esc,
+        in_thread_diag,
+        in_thread_scratch,
+        after_owner_esc,
+    ) = {
         let _outer = outer_region.enter();
         let _scratch = scratch_region.enter_scratch();
-        let (a, b) = {
+        let (a, b, s1) = {
             let _o = enter_owner(owner.addr());
             let a = {
                 let _e = escape_scratch();
@@ -390,16 +402,36 @@ fn enter_owner_pauses_enclosing_scratch() {
                 let _e = escape_for_diagnostic();
                 P::new(33u64)
             };
-            (a, b)
+            let s1 = P::new_scratch(34u64);
+            assert!(!scratch_contains(s1.addr()));
+            (a, b, s1)
+        };
+        let (ta, tb, s2) = {
+            let _o = enter_owner(thread_owner.addr());
+            let ta = {
+                let _e = escape_scratch();
+                P::new(55u64)
+            };
+            let tb = {
+                let _e = escape_for_diagnostic();
+                P::new(66u64)
+            };
+            let s2 = P::new_scratch(67u64);
+            assert!(!scratch_contains(s2.addr()));
+            (ta, tb, s2)
         };
         let c = {
             let _e = escape_scratch();
             P::new(44u64)
         };
-        (a, b, c)
+        (a, b, s1, ta, tb, s2, c)
     };
     assert!(Region::containing(in_owner_esc.addr()).unwrap().ptr_eq(&owner_region));
     assert!(Region::containing(in_owner_diag.addr()).unwrap().ptr_eq(&owner_region));
+    assert!(Region::containing(in_owner_scratch.addr()).unwrap().ptr_eq(&owner_region));
+    assert!(Region::containing(in_thread_esc.addr()).is_none());
+    assert!(Region::containing(in_thread_diag.addr()).is_none());
+    assert!(Region::containing(in_thread_scratch.addr()).is_none());
     assert!(Region::containing(after_owner_esc.addr()).unwrap().ptr_eq(&outer_region));
 }
 

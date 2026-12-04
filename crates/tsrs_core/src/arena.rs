@@ -1204,7 +1204,7 @@ pub fn enter_owner(addr: usize) -> Option<RegionScope> {
         // Scratch regions are not registered: an object of the one entered on this thread (a checker's, a file's
         // emit) keeps its data there, as when no region is registered, instead of leaking it into the thread arena.
         None if scratch_contains(addr) => return None,
-        None => enter_thread_arena(),
+        None => enter_thread_arena().pause_scratch(),
     })
 }
 
@@ -1227,7 +1227,7 @@ pub fn enter_table_owner(addr: usize) -> Option<RegionScope> {
         Some(region) if std::ptr::eq(&raw const *region.0.arena, current) => None,
         // As in `enter_owner`: a table in the scratch region entered on this thread, which is the current target.
         None if std::ptr::eq(scratch_arena(), current) && scratch_contains(addr) => None,
-        _ => Some(enter_thread_arena()),
+        _ => Some(enter_thread_arena().pause_scratch()),
     }
 }
 
@@ -1367,7 +1367,8 @@ fn escape_scratch_unless_inside(addr: usize) -> Option<RegionScope> {
     if scratch_arena().is_null() || scratch_contains(addr) {
         return None;
     }
-    escape_scratch()
+    let scope = escape_scratch().unwrap_or_else(|| RegionScope::push(current_target(), None));
+    Some(scope.pause_scratch())
 }
 
 /// Whether a scratch region is entered on this thread.
