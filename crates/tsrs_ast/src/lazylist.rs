@@ -30,6 +30,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use tsrs_core::{OwnedCell, P};
 
 use crate::ast::{Node, SourceFile};
+use crate::diagnostic::Diagnostic;
 use crate::flow::FlowNode;
 use crate::nodeflags::NodeFlags;
 
@@ -84,6 +85,8 @@ pub struct LazyNodeList {
     pub parsing_contexts: u32,
     /// Set by the binder before `DEFERRED`.
     bind: OwnedCell<Option<P<LazyBindContext>>>,
+    /// Bind diagnostics collected when a deferred list is forced (read when the file is checked or queried).
+    bind_diagnostics: OwnedCell<&'static [P<Diagnostic>]>,
 }
 
 /// Parses a lazy list again (the parser hook): returns its members, parents set to the owner.
@@ -142,6 +145,7 @@ impl LazyNodeList {
             context_flags,
             parsing_contexts,
             bind: OwnedCell::new(None),
+            bind_diagnostics: OwnedCell::new(&[]),
         }
     }
 
@@ -198,6 +202,15 @@ impl LazyNodeList {
         self.bind.get()
     }
 
+    pub fn set_bind_diagnostics(&self, diags: &'static [P<Diagnostic>]) {
+        self.bind_diagnostics.set(diags);
+    }
+
+    #[inline]
+    pub fn bind_diagnostics(&self) -> &'static [P<Diagnostic>] {
+        self.bind_diagnostics.get()
+    }
+
     /// Binder (while the file is bound, in a state the record cannot replay): parse the list now; the caller binds it
     /// right where it is, as if it had never been lazy.
     pub fn parse_now(&self, file: P<SourceFile>) -> &'static [P<Node>] {
@@ -213,6 +226,24 @@ impl LazyNodeList {
     #[cold]
     #[inline(never)]
     pub(crate) fn force_nodes(&self) -> &'static [P<Node>] {
+        // Acquire: pairs with the Release store of `DONE`, which publishes `nodes` and what the binder wrote.
+        match self.state.load(Ordering::Acquire) {
+            DONE => return self.nodes.get(),
+            PENDING => return &[],
+            // Relaxed: the forcing thread stores its token on this thread right after winning the exchange.
+            FORCING | FORCING_WITH_WAITERS
+                if self.forcer.load(Ordering::Relaxed) == thread_token() =>
+            {
+                return self.nodes.get();
+            }
+            _ => {}
+        }
+        let file = crate::utilities_1::get_source_file_of_node(Some(self.owner()))
+            .expect("a lazy list's file");
+        // Route forced AST/binder allocations into the owning file's region (ParseCache in --api) so
+        // they are freed with the file; enters the thread arena when the file has no registered region
+        // (CLI). Entering before `FORCING` keeps one lock order (`file_region.lock` -> `FORCING`).
+        let _owner = tsrs_core::arena::enter_owner(file.addr());
         loop {
             // Acquire: pairs with the Release store of `DONE`, which publishes `nodes` and what the binder wrote.
             match self.state.load(Ordering::Acquire) {
@@ -227,7 +258,7 @@ impl LazyNodeList {
                     {
                         // Relaxed: read back only by this thread; another thread only needs to see a different value.
                         self.forcer.store(thread_token(), Ordering::Relaxed);
-                        return self.force(s == DEFERRED);
+                        return self.force(file, s == DEFERRED);
                     }
                 }
                 _ => {
@@ -272,12 +303,7 @@ impl LazyNodeList {
         }
     }
 
-    fn force(&self, bind: bool) -> &'static [P<Node>] {
-        let file = crate::utilities_1::get_source_file_of_node(Some(self.owner()))
-            .expect("a lazy list's file");
-        // The reader may be inside a scratch region or another allocation scope: the tree is shared and permanent.
-        let _escape = tsrs_core::arena::escape_scratch();
-        let _arena = tsrs_core::arena::enter_thread_arena();
+    fn force(&self, file: P<SourceFile>, bind: bool) -> &'static [P<Node>] {
         let nodes = (PARSE_HOOK.get().expect("lazy list parse hook"))(self, file);
         // Set before binding: the binder's own reads of the list (re-entrant, `FORCING` by this thread) see it.
         self.nodes.set(nodes);

@@ -362,3 +362,81 @@ fn long_lived_regions_in_large_slabs_do_not_keep_freed_slabs() {
         shared >> 20
     );
 }
+
+/// Entering an owning region via `enter_owner` while inside a scratch region must pause that scratch
+/// region so `escape_scratch` / `escape_for_diagnostic` keep allocations inside the owning region
+/// instead of escaping to the enclosing scratch's root.
+#[test]
+fn enter_owner_pauses_enclosing_scratch() {
+    use tsrs_core::arena::{Region, enter_owner, escape_for_diagnostic, escape_scratch};
+
+    let owner_region = Region::new(4096);
+    let owner = {
+        let _s = owner_region.enter();
+        P::new(11u64)
+    };
+    let outer_region = Region::new(4096);
+    let scratch_region = Region::new_scratch(4096);
+    let (in_owner_esc, in_owner_diag, after_owner_esc) = {
+        let _outer = outer_region.enter();
+        let _scratch = scratch_region.enter_scratch();
+        let (a, b) = {
+            let _o = enter_owner(owner.addr());
+            let a = {
+                let _e = escape_scratch();
+                P::new(22u64)
+            };
+            let b = {
+                let _e = escape_for_diagnostic();
+                P::new(33u64)
+            };
+            (a, b)
+        };
+        let c = {
+            let _e = escape_scratch();
+            P::new(44u64)
+        };
+        (a, b, c)
+    };
+    assert!(Region::containing(in_owner_esc.addr()).unwrap().ptr_eq(&owner_region));
+    assert!(Region::containing(in_owner_diag.addr()).unwrap().ptr_eq(&owner_region));
+    assert!(Region::containing(after_owner_esc.addr()).unwrap().ptr_eq(&outer_region));
+}
+
+/// Regions that grow beyond 4 MiB allocate standard 1 MiB growth chunks that return to `SLAB_CACHE`
+/// on drop and are reused by subsequent regions instead of churning uncacheable odd-sized slabs.
+#[cfg(compressed_ptrs)]
+#[test]
+fn large_region_growth_reuses_standard_slabs() {
+    use rustc_hash::FxHashSet;
+    use tsrs_core::arena::Region;
+
+    if std::env::var_os("TSRS_ARENA_POISON").is_some_and(|v| v == "1") {
+        return;
+    }
+
+    let alloc_6mib = || -> (Region, FxHashSet<usize>) {
+        let r = Region::new(1 << 20);
+        let mut pages = FxHashSet::default();
+        {
+            let _s = r.enter();
+            for _ in 0..96 {
+                let slice = tsrs_core::alloc_vec(vec![0u64; 8192]); // 64 KiB each = 6 MiB total
+                pages.insert(slice.as_ptr() as usize & !((1 << 20) - 1));
+            }
+        }
+        (r, pages)
+    };
+
+    let (r1, slabs1) = alloc_6mib();
+    drop(r1);
+    let (r2, slabs2) = alloc_6mib();
+    let reused = slabs1.intersection(&slabs2).count();
+    drop(r2);
+    assert!(
+        reused >= 2,
+        "expected >=2 reused 1 MiB slabs across sequential 6 MiB regions, got {reused} (slabs1={}, slabs2={})",
+        slabs1.len(),
+        slabs2.len()
+    );
+}
