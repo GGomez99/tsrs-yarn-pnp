@@ -2645,8 +2645,11 @@ fn test_parse_json_config_file_content_single_threaded_reads_directories_seriall
             },
         )
     };
-    let host =
-        VfsParseConfigHost { vfs: P::new(fs).get(), current_directory: "/project".to_string() };
+    let host = VfsParseConfigHost {
+        vfs: P::new(fs).get(),
+        current_directory: "/project".to_string(),
+        pnp_api: None,
+    };
 
     let parsed = parse_json_config_file_content(
         CompilerOptionsValue::Object(OrderedMap::default()),

@@ -553,7 +553,7 @@ impl Drop for CurrentSlab {
 #[cfg(compressed_ptrs)]
 static SLAB_CACHE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 #[cfg(compressed_ptrs)]
-const SLAB_CACHE_MAX: usize = 256;
+const SLAB_CACHE_MAX: usize = 128;
 
 fn new_slab(size: usize, live: usize) -> *const Slab {
     let size = size.div_ceil(PAGE) * PAGE;

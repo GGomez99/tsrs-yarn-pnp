@@ -1,0 +1,1 @@
+index.ts(9,20): error TS2339: Property 'a' does not exist on type '{ b?: number | undefined; }'.
