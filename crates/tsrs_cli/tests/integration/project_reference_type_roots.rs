@@ -1,0 +1,72 @@
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+// A manifest that puts an @types package in the project, the way an install without a
+// node_modules tree does, so the automatic type directives have a type root to read.
+const MANIFEST: &str = "const RAW_RUNTIME_STATE = '{\"dependencyTreeRoots\": [{\"name\": \"project\", \"reference\": \"workspace:.\"}], \"enableTopLevelFallback\": false, \"fallbackPool\": [], \"fallbackExclusionList\": [], \"packageRegistryData\": [[\"\", [[\"\", {\"packageLocation\": \"./\", \"packageDependencies\": [[\"@types/dep\", \"npm:1.0.0\"]], \"linkType\": \"SOFT\"}]]], [\"@types/dep\", [[\"npm:1.0.0\", {\"packageLocation\": \"./cache/@types-dep/\", \"packageDependencies\": [], \"linkType\": \"HARD\"}]]]]}';";
+
+fn write(dir: &Path, rel: &str, body: &str) {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
+
+/// A program with a referenced project and automatic type directives: the reference's output
+/// declarations make the file loader read its files through a declaration-faking host, and the
+/// type roots make it ask that host's file system for a directory listing.
+fn write_fixture(dir: &Path) {
+    write(dir, ".pnp.cjs", MANIFEST);
+    write(
+        dir,
+        "cache/@types-dep/package.json",
+        "{\"name\": \"@types/dep\", \"types\": \"index.d.ts\"}",
+    );
+    write(dir, "cache/@types-dep/index.d.ts", "declare const dep: number;\n");
+    write(
+        dir,
+        "tsconfig.json",
+        "{\"files\": [\"src/index.ts\"], \"references\": [{\"path\": \"./lib\"}], \"compilerOptions\": {\"types\": [\"*\"], \"composite\": true, \"declaration\": true, \"outDir\": \"dist\"}}",
+    );
+    write(dir, "src/index.ts", "import { value } from \"../lib\";\nexport const x: number = value;\n");
+    write(
+        dir,
+        "lib/tsconfig.json",
+        "{\"files\": [\"index.ts\"], \"compilerOptions\": {\"composite\": true, \"outDir\": \"dist\"}}",
+    );
+    write(dir, "lib/index.ts", "export const value = 1;\n");
+}
+
+/// A program with a referenced project and a manifest type root builds cleanly.
+///
+/// The declaration-faking host’s panic (automatic type directives asking that host for a
+/// directory listing) was reproduced through the editor daemon’s session, which reaches the
+/// loader the same way this build command does (notes/lsp-daemon-readiness.md). The daemon
+/// session itself cannot be pinned here yet: replaying its exact traffic against the built
+/// binary hangs on this fixture in a way the armed session does not, and the pin that exists
+/// is the CLI configuration. Do not claim more: this test does not itself drive the daemon
+/// traffic.
+#[test]
+fn a_program_with_references_and_type_roots_builds() {
+    let dir = std::env::temp_dir().join(format!("tsrs-refs-types-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_fixture(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tsrs"))
+        .args(["--build", "tsconfig.json"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "build failed: {:?}\n{stderr}",
+        output.status.code()
+    );
+    assert!(
+        !stderr.contains("should not be called by resolver") && !stderr.contains("panicked"),
+        "the build reached the declaration-faking host: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

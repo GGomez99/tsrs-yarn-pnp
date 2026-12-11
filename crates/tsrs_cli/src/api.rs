@@ -39,7 +39,11 @@ pub fn parse_api_flags(args: &[String]) -> Result<ApiFlags, ()> {
         "use a named pipe (Windows) or create a private Unix socket at <path>/socket, where <path> must not exist",
     );
     flags.string("callbacks", "comma-separated list of FS callbacks and defaults to enable");
-    flags.bool("useCaseSensitiveFileNames", "treat filesystem paths as case-sensitive");
+    flags.bool_default(
+        "useCaseSensitiveFileNames",
+        osvfs::fs().use_case_sensitive_file_names(),
+        "treat filesystem paths as case-sensitive",
+    );
     flags.bool("async", "use JSON-RPC protocol instead of MessagePack (for async API)");
     flags.bool(
         "timing",
@@ -54,15 +58,7 @@ pub fn parse_api_flags(args: &[String]) -> Result<ApiFlags, ()> {
             .map(|d| d.replace('\\', "/"))
             .map_err(|_| ())?,
     };
-    let case_flag_given = args.iter().any(|a| {
-        let a = a.trim_start_matches('-');
-        a == "useCaseSensitiveFileNames" || a.starts_with("useCaseSensitiveFileNames=")
-    });
-    let case_sensitive = if case_flag_given {
-        flags.bool_value("useCaseSensitiveFileNames")
-    } else {
-        osvfs::fs().use_case_sensitive_file_names()
-    };
+    let case_sensitive = flags.bool_value("useCaseSensitiveFileNames");
     let callbacks = flags.string_value("callbacks");
     Ok(ApiFlags {
         cwd,
@@ -82,15 +78,24 @@ pub fn parse_api_flags(args: &[String]) -> Result<ApiFlags, ()> {
 /// Go `StdioServer.Run` setup: the session over bundled libs + OS filesystem, wrapped by the client
 /// callback filesystem (the CLI always passes a case-sensitivity setting, so Go always wraps).
 pub fn new_api_session(flags: &ApiFlags) -> Result<(Arc<Session>, Arc<CallbackFs>), String> {
-    let base: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
+    let os_fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
     let config = CallbackConfig::parse(&flags.callbacks)?;
+    let system_cwd = osvfs::getwd().map(|d| d.replace('\\', "/")).map_err(|e| e.to_string())?;
+    let cwd = tspath::to_rooted_path(&flags.cwd, &system_cwd);
+    // Probe Yarn PnP on the OS filesystem before wrapping in CallbackFs: new_api_session runs
+    // before the transport connection exists, so probing through CallbackFs would trigger client
+    // callbacks before set_connection and unwind. Keeping PnpVfs beneath CallbackFs also lets zip
+    // archive reads hit disk directly while client callbacks remain on top.
+    let (base, pnp_api) = match tsrs_pnp::pnp::init_pnp_project(Arc::clone(&os_fs), &cwd) {
+        Some((overlay, pnp_api)) => (overlay, Some(pnp_api)),
+        None => (os_fs, None),
+    };
     let callback_fs = Arc::new(CallbackFs::new(base, &config, Some(flags.case_sensitive)));
     let fs: Arc<dyn FS> = Arc::<CallbackFs>::clone(&callback_fs);
-    let mut options =
-        SessionOptions::new(flags.cwd.clone(), bundled::default_lib_path(), fs, !flags.is_async);
+    let mut options = SessionOptions::new(cwd, bundled::default_lib_path(), fs, !flags.is_async);
     options.run_external_code = flags.run_external_code;
     options.content_mapper_spawner = Some(Arc::new(tsrs_contentmapper::ProcessSpawner));
-    let session = Session::new(options);
+    let session = Session::new_with_pnp(options, pnp_api);
     Ok((session, callback_fs))
 }
 
