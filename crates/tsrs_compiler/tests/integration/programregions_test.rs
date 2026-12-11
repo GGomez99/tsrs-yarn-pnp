@@ -73,7 +73,7 @@ fn free_program_releases_compiler_host_with_automatic_type_directives() {
         None,
     );
     let weak_host = Arc::downgrade(&host);
-    let program = new_program(ProgramOptions::new(P::new(config), host));
+    let program = new_program(&tsrs_compiler::Context::background(), ProgramOptions::new(P::new(config), host)).unwrap();
     assert!(program.get_source_file("/node_modules/@types/foo/index.d.ts").is_some());
     // SAFETY: this program has no shared versions or live checker handles.
     unsafe { free_unshared_program(program) };

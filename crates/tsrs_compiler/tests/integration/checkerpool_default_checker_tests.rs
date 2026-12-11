@@ -84,7 +84,7 @@ fn program_with_files(count: usize, explicit_checkers: Option<i64>, single_threa
     if single_threaded {
         opts.single_threaded = Tristate::True;
     }
-    new_program(opts)
+    new_program(&tsrs_compiler::Context::background(), opts).unwrap()
 }
 
 /// The default is every core up to 16, half the cores above that, never below Go's 4 or above 32: a 17-33 core

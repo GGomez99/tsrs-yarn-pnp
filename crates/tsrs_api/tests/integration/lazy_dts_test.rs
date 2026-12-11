@@ -29,13 +29,13 @@ fn snapshot_id(r: &Value) -> u64 {
     }
 }
 
-fn project_id_for_config(r: &Value, cfg: &str) -> String {
+fn project_handle_for_config(r: &Value, cfg: &str) -> u64 {
     arr(get(r, "projects"))
         .iter()
         .find(|p| matches!(p, Value::Object(m) if m.get("configFileName") == Some(&Value::String(cfg.to_string()))))
         .map_or_else(
             || panic!("config {cfg} not found in {}", json::marshal(r).unwrap()),
-            |p| str_of(get(p, "id")).to_string(),
+            |p| num_of(get(p, "handle")),
         )
 }
 
@@ -131,11 +131,11 @@ export const x: SharedUsed = { id: 1, label: 'a' };
     // 1. Open pkg1 (skipLibCheck: true), verify semantic diagnostics force referenced .d.ts members.
     let r1 = call(&s, "createSnapshot", &format!(r#"{{"openProjects":[{}]}}"#, quote(&pkg1_cfg)));
     let snap1 = snapshot_id(&r1);
-    let proj1 = project_id_for_config(&r1, &pkg1_cfg);
+    let proj1 = project_handle_for_config(&r1, &pkg1_cfg);
     let sem1 = call(
         &s,
         "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap1},"project":{}}}"#, quote(&proj1)),
+        &format!(r#"{{"snapshot":{snap1},"project":{proj1}}}"#),
     );
     let codes1 = diag_codes(&sem1);
     assert!(codes1.contains(&2322), "expected TS2322 on bad SharedUsed assignment, got {codes1:?}");
@@ -144,11 +144,7 @@ export const x: SharedUsed = { id: 1, label: 'a' };
     let sf_local = call(
         &s,
         "getSourceFile",
-        &format!(
-            r#"{{"snapshot":{snap1},"project":{},"file":{}}}"#,
-            quote(&proj1),
-            quote(&pkg1_dts)
-        ),
+        &format!(r#"{{"snapshot":{snap1},"project":{proj1},"file":{}}}"#, quote(&pkg1_dts)),
     );
     assert!(!matches!(sf_local, Value::Null));
 
@@ -156,11 +152,7 @@ export const x: SharedUsed = { id: 1, label: 'a' };
     let bind_shared = call(
         &s,
         "getBindDiagnostics",
-        &format!(
-            r#"{{"snapshot":{snap1},"project":{},"files":[{}]}}"#,
-            quote(&proj1),
-            quote(&shared_dts)
-        ),
+        &format!(r#"{{"snapshot":{snap1},"project":{proj1},"files":[{}]}}"#, quote(&shared_dts)),
     );
     let bind_codes = diag_codes(&bind_shared);
     assert!(
@@ -180,23 +172,19 @@ export const x: SharedUsed = { id: 1, label: 'a' };
         ),
     );
     let snap2 = snapshot_id(&r2);
-    let proj2 = project_id_for_config(&r2, &pkg2_cfg);
+    let proj2 = project_handle_for_config(&r2, &pkg2_cfg);
     call(&s, "release", &format!(r#"{{"snapshot":{snap1}}}"#));
 
     let sem2 = call(
         &s,
         "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap2},"project":{}}}"#, quote(&proj2)),
+        &format!(r#"{{"snapshot":{snap2},"project":{proj2}}}"#),
     );
     assert!(arr(&sem2).is_empty(), "expected 0 diagnostics in pkg2, got {}", json::marshal(&sem2).unwrap());
     let sf_shared = call(
         &s,
         "getSourceFile",
-        &format!(
-            r#"{{"snapshot":{snap2},"project":{},"file":{}}}"#,
-            quote(&proj2),
-            quote(&shared_dts)
-        ),
+        &format!(r#"{{"snapshot":{snap2},"project":{proj2},"file":{}}}"#, quote(&shared_dts)),
     );
     assert!(!matches!(sf_shared, Value::Null));
 
@@ -212,13 +200,13 @@ export const x: SharedUsed = { id: 1, label: 'a' };
         ),
     );
     let snap3 = snapshot_id(&r3);
-    let proj3 = project_id_for_config(&r3, &pkg3_cfg);
+    let proj3 = project_handle_for_config(&r3, &pkg3_cfg);
     call(&s, "release", &format!(r#"{{"snapshot":{snap2}}}"#));
 
     let sem3 = call(
         &s,
         "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap3},"project":{}}}"#, quote(&proj3)),
+        &format!(r#"{{"snapshot":{snap3},"project":{proj3}}}"#),
     );
     let codes3 = diag_codes(&sem3);
     assert!(
@@ -267,14 +255,14 @@ export const x: Big = {{ a: 's', b: 1, v{i}: true }};
         );
         let r = call(&s, "createSnapshot", &format!(r#"{{"openProjects":[{}]}}"#, quote(&cfg)));
         let snap = snapshot_id(&r);
-        let proj = project_id_for_config(&r, &cfg);
+        let proj = project_handle_for_config(&r, &cfg);
         if let Some(p) = prev_snap.replace(snap) {
             call(&s, "release", &format!(r#"{{"snapshot":{p}}}"#));
         }
         let sem = call(
             &s,
             "getSemanticDiagnostics",
-            &format!(r#"{{"snapshot":{snap},"project":{}}}"#, quote(&proj)),
+            &format!(r#"{{"snapshot":{snap},"project":{proj}}}"#),
         );
         assert!(arr(&sem).is_empty(), "round {i} unexpected diags: {}", json::marshal(&sem).unwrap());
     }

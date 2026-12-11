@@ -644,12 +644,12 @@ fn api_async_callbacks_read_file_with_yarn_pnp() {
     );
 
     let snap_id = json::marshal(get(&snapshot, "snapshot")).unwrap();
-    let project_id = match get(&snapshot, "projects") {
-        Value::Array(projects) => json::marshal(get(&projects[0], "id")).unwrap(),
+    let project_handle = match get(&snapshot, "projects") {
+        Value::Array(projects) => json::marshal(get(&projects[0], "handle")).unwrap(),
         other => panic!("expected projects array: {other:?}"),
     };
     let diag_params = format!(
-        r#"{{"snapshot":{snap_id},"project":{project_id},"files":["{index_path}"]}}"#
+        r#"{{"snapshot":{snap_id},"project":{project_handle},"files":["{index_path}"]}}"#
     );
     let diagnostics = client.call("getSemanticDiagnostics", Some(&diag_params), |method, _| {
         assert_eq!(method, "readFile");
