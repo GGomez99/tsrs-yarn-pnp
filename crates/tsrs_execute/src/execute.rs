@@ -4,10 +4,13 @@
 use std::sync::Arc;
 
 use tsrs_ast::new_compiler_diagnostic;
-use tsrs_compiler::{Context, ProgramOptions, new_cached_fs_compiler_host, new_program};
+use tsrs_compiler::{
+    Context, ProgramOptions, new_cached_fs_compiler_host_with_pnp_api, new_program,
+};
 use tsrs_core::P;
 use tsrs_core::tspath;
 use tsrs_diagnostics as diagnostics;
+use tsrs_pnp::pnpapi::PnpApi;
 use tsrs_tsoptions::{self as tsoptions, CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::FS;
 
@@ -21,11 +24,16 @@ use crate::tsc::{
 pub struct SysParseConfigHost {
     sys: &'static dyn System,
     fs: Arc<dyn FS>,
+    /// The manifest of the project being parsed, when Yarn installed it with Plug'n'Play: a config
+    /// that extends a package resolves through it. Read once, when the host is built.
+    pnp_api: Option<Arc<PnpApi>>,
 }
 
 /// The config parse host for `sys` (leaked: tsoptions keeps it for the parsed command line's lifetime).
 pub fn parse_config_host(sys: &'static dyn System) -> &'static SysParseConfigHost {
-    Box::leak(Box::new(SysParseConfigHost { sys, fs: sys.fs() }))
+    let pnp_api =
+        tsrs_pnp::pnp::init_pnp_api(sys.fs(), sys.get_current_directory()).map(Arc::new);
+    Box::leak(Box::new(SysParseConfigHost { sys, fs: sys.fs(), pnp_api }))
 }
 
 impl ParseConfigHost for SysParseConfigHost {
@@ -35,6 +43,10 @@ impl ParseConfigHost for SysParseConfigHost {
 
     fn get_current_directory(&self) -> &str {
         self.sys.get_current_directory()
+    }
+
+    fn pnp_api(&self) -> Option<&PnpApi> {
+        self.pnp_api.as_deref()
     }
 }
 
@@ -373,6 +385,7 @@ fn tsc_compilation(
         return perform_incremental_compilation(
             ctx,
             sys,
+            host.pnp_api.clone(),
             config_for_compilation,
             &report_diagnostic,
             format_diagnostic.as_ref(),
@@ -385,6 +398,7 @@ fn tsc_compilation(
     perform_compilation(
         ctx,
         sys,
+        host.pnp_api.clone(),
         config_for_compilation,
         &report_diagnostic,
         format_diagnostic.as_ref(),
@@ -438,9 +452,26 @@ fn leaf_freeing_allowed(
         && !options.explain_files.is_true()
 }
 
+/// The file system and manifest a compilation runs with: the manifest the config host already
+/// read, with `fs` wrapped in its archive overlay, or the system's `fs` when no manifest covers the
+/// project. Reading it again here would parse the whole manifest a second time per run.
+fn compile_fs(
+    sys: &'static dyn System,
+    pnp_api: Option<Arc<PnpApi>>,
+) -> (Arc<dyn FS>, Option<Arc<PnpApi>>) {
+    match pnp_api {
+        Some(pnp_api) => {
+            let (fs, pnp_api) = tsrs_pnp::pnp::pnp_project_for(sys.fs(), pnp_api);
+            (fs, Some(pnp_api))
+        }
+        None => (sys.fs(), None),
+    }
+}
+
 fn perform_compilation(
     ctx: &Context,
     sys: &'static dyn System,
+    pnp_api: Option<Arc<PnpApi>>,
     config: P<ParsedCommandLine>,
     report_diagnostic: &tsc::DiagnosticReporter,
     format_diagnostic: Option<&tsc::DiagnosticFormatter>,
@@ -456,11 +487,13 @@ fn perform_compilation(
         host: content_mapper_host.clone(),
         project: content_mapper_project.clone(),
     };
-    let host = new_cached_fs_compiler_host(
+    let (fs, pnp_api) = compile_fs(sys, pnp_api);
+    let host = new_cached_fs_compiler_host_with_pnp_api(
         sys.get_current_directory(),
-        sys.fs(),
+        fs,
         sys.default_library_path(),
         Some(extended_config_cache),
+        pnp_api,
         Some(get_trace_from_sys(sys, testing)),
         content_mapper_project,
     );
@@ -534,6 +567,7 @@ fn perform_compilation(
 fn perform_incremental_compilation(
     ctx: &Context,
     sys: &'static dyn System,
+    pnp_api: Option<Arc<PnpApi>>,
     config: P<ParsedCommandLine>,
     report_diagnostic: &tsc::DiagnosticReporter,
     format_diagnostic: Option<&tsc::DiagnosticFormatter>,
@@ -549,11 +583,13 @@ fn perform_incremental_compilation(
         host: content_mapper_host.clone(),
         project: content_mapper_project.clone(),
     };
-    let host = new_cached_fs_compiler_host(
+    let (fs, pnp_api) = compile_fs(sys, pnp_api);
+    let host = new_cached_fs_compiler_host_with_pnp_api(
         sys.get_current_directory(),
-        sys.fs(),
+        fs,
         sys.default_library_path(),
         Some(extended_config_cache),
+        pnp_api,
         Some(get_trace_from_sys(sys, testing)),
         content_mapper_project,
     );

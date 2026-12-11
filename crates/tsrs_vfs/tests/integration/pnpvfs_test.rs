@@ -1,0 +1,291 @@
+use std::io::{Cursor, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use tsrs_vfs::pnpvfs::PnpVfs;
+use tsrs_vfs::{FileMode, FS, osvfs, vfstest};
+use zip::write::SimpleFileOptions;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Patches a well-formed archive so two central directory records share one name. The zip writer
+/// refuses duplicates, and an archive that records one name twice is exactly the input this overlay
+/// must not trust.
+fn archive_with_repeated_name() -> Vec<u8> {
+    let mut bytes = archive(&[
+        ("pkg/a1.d.ts", b"export declare const first: 1;"),
+        ("pkg/a2.d.ts", b"export declare const second: 2;"),
+    ]);
+    let (needle, replacement) = (b"pkg/a2.d.ts", b"pkg/a1.d.ts");
+    assert_eq!(needle.len(), replacement.len());
+    let mut offset = 0;
+    while let Some(index) = bytes[offset..].windows(needle.len()).position(|w| w == needle) {
+        let start = offset + index;
+        bytes[start..start + needle.len()].copy_from_slice(replacement);
+        offset = start + needle.len();
+    }
+    bytes
+}
+
+fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, contents) in files {
+        writer
+            .start_file(
+                path,
+                SimpleFileOptions::default()
+                    .last_modified_time(
+                        zip::DateTime::from_date_and_time(2023, 1, 2, 3, 4, 6).unwrap(),
+                    )
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(contents).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn reads_and_enumerates_zip_entries() {
+    let zip_path = "/project/cache/pkg.zip";
+    let base = vfstest::from_map(
+        [(
+            zip_path,
+            archive(&[
+                ("node_modules/pkg/index.d.ts", b"export declare const value: 1;"),
+                ("package.json", br#"{"name":"pkg"}"#),
+            ]),
+        )],
+        true,
+    );
+    let fs = PnpVfs::new(base);
+    let declaration = format!("{zip_path}/node_modules/pkg/index.d.ts");
+
+    assert!(fs.file_exists(zip_path));
+    assert!(fs.directory_exists(zip_path));
+    assert!(fs.file_exists(&declaration));
+    assert!(!fs.file_exists(&format!("{zip_path}/node_modules/pkg/INDEX.d.ts")));
+    assert_eq!(fs.read_file(&declaration).as_deref(), Some("export declare const value: 1;"));
+    assert!(fs.directory_exists(&format!("{zip_path}/node_modules/pkg")));
+    let file_info = fs.stat(&declaration).unwrap();
+    assert_eq!(file_info.size, 30);
+    assert_eq!(
+        file_info.mod_time,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_672_628_646))
+    );
+    assert_eq!(fs.get_accessible_entries(zip_path).directories, ["node_modules"]);
+    assert_eq!(fs.get_accessible_entries(&format!("{zip_path}/node_modules")).directories, ["pkg"]);
+    assert_eq!(
+        fs.get_accessible_entries(&format!("{zip_path}/node_modules/pkg")).files,
+        ["index.d.ts"]
+    );
+    assert_eq!(fs.realpath(&declaration), declaration);
+}
+
+#[test]
+fn falls_back_to_plain_files_and_reports_case_sensitivity() {
+    let base = vfstest::from_map(
+        [("/project/src/main.ts", "export {};"), ("/project/src/Other.ts", "export {};")],
+        false,
+    );
+    let fs = PnpVfs::new(base);
+
+    assert!(fs.use_case_sensitive_file_names());
+    assert!(fs.file_exists("/project/src/main.ts"));
+    assert_eq!(fs.read_file("/project/src/main.ts").as_deref(), Some("export {};"));
+    assert!(fs.file_exists("/project/src/other.ts"));
+    assert!(fs.directory_exists("/project/src"));
+}
+
+#[test]
+fn malformed_archives_and_unsafe_entries_are_not_exposed() {
+    let zip_path = "/project/cache/pkg.zip";
+    let base = vfstest::from_map(
+        [
+            (
+                zip_path,
+                archive(&[
+                    ("../outside.d.ts", b"export declare const escaped: 1;"),
+                    ("pkg/../../outside.d.ts", b"export declare const escaped: 2;"),
+                    ("pkg/index.d.ts", b"export declare const safe: 1;"),
+                ]),
+            ),
+            ("/project/cache/corrupt.zip", b"not a zip archive".to_vec()),
+        ],
+        true,
+    );
+    let fs = PnpVfs::new(base);
+
+    assert!(fs.file_exists(&format!("{zip_path}/pkg/index.d.ts")));
+    assert!(!fs.file_exists(&format!("{zip_path}/../outside.d.ts")));
+    assert_eq!(fs.get_accessible_entries(zip_path).directories, ["pkg"]);
+    assert!(!fs.file_exists("/project/cache/corrupt.zip/missing.ts"));
+    assert_eq!(fs.get_accessible_entries("/project/cache/corrupt.zip").files, Vec::<String>::new());
+}
+
+#[test]
+fn duplicate_entries_are_not_served() {
+    let zip_path = "/project/cache/pkg.zip";
+    let base = vfstest::from_map(
+        [
+            (zip_path, archive_with_repeated_name()),
+            (
+                "/project/cache/normalized.zip",
+                archive(&[
+                    ("pkg/index.d.ts", b"export declare const first: 1;"),
+                    ("pkg/nested/index.d.ts", b"export declare const nested: 1;"),
+                    ("pkg/./nested/../nested/index.d.ts", b"export declare const rewritten: 2;"),
+                    ("pkg/keep.d.ts", b"export declare const keep: 1;"),
+                ]),
+            ),
+        ],
+        true,
+    );
+    let fs = PnpVfs::new(base);
+
+    let repeated = format!("{zip_path}/pkg/a1.d.ts");
+    assert!(!fs.file_exists(&repeated), "{repeated} served one of its duplicate payloads");
+    assert_eq!(fs.read_file(&repeated), None);
+    assert!(fs.stat(&repeated).is_none());
+
+    // "pkg/nested/index.d.ts" and "pkg/./nested/../nested/index.d.ts" normalize to one name.
+    let normalized = "/project/cache/normalized.zip/pkg/nested/index.d.ts";
+    assert!(!fs.file_exists(normalized), "{normalized} served one of its duplicate payloads");
+    assert_eq!(fs.read_file(normalized), None);
+    assert!(fs.stat(normalized).is_none());
+
+    let kept = "/project/cache/normalized.zip/pkg/keep.d.ts";
+    assert_eq!(fs.read_file(kept).as_deref(), Some("export declare const keep: 1;"));
+    assert_eq!(
+        fs.get_accessible_entries("/project/cache/normalized.zip/pkg").files,
+        ["index.d.ts", "keep.d.ts"]
+    );
+}
+
+#[test]
+fn stat_keeps_the_permissions_recorded_in_the_zip_header() {
+    let zip_path = "/project/cache/pkg.zip";
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file(
+            "pkg/readonly.d.ts",
+            SimpleFileOptions::default().unix_permissions(0o444),
+        )
+        .unwrap();
+    writer.write_all(b"export declare const readonly: 1;").unwrap();
+    writer
+        .start_file(
+            "pkg/executable.js",
+            SimpleFileOptions::default().unix_permissions(0o755),
+        )
+        .unwrap();
+    writer.write_all(b"module.exports = 1;").unwrap();
+    writer
+        .add_directory("pkg/sub", SimpleFileOptions::default().unix_permissions(0o700))
+        .unwrap();
+    writer
+        .start_file("pkg/default.d.ts", SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"export declare const defaultMode: 1;").unwrap();
+    let base = vfstest::from_map([(zip_path, writer.finish().unwrap().into_inner())], true);
+    let fs = PnpVfs::new(base);
+
+    let mode = |path: &str| fs.stat(&format!("{zip_path}/{path}")).unwrap().mode;
+    assert_eq!(mode("pkg/readonly.d.ts"), FileMode::from_bits_retain(0o444));
+    assert_eq!(mode("pkg/executable.js"), FileMode::from_bits_retain(0o755));
+    assert_eq!(mode("pkg/sub"), FileMode::Dir | FileMode::from_bits_retain(0o700));
+    assert_eq!(mode("pkg/default.d.ts"), FileMode::from_bits_retain(0o644));
+}
+
+#[test]
+fn virtual_paths_resolve_without_escaping_their_root() {
+    let base = vfstest::from_map(
+        [
+            (
+                "/project/packages/pkg/index.d.ts",
+                vfstest::MapFile::from("export declare const value: 1;"),
+            ),
+            (
+                "/project/secret.d.ts",
+                vfstest::MapFile::from("export declare const secret: 1;"),
+            ),
+            (
+                "/project/packages/pkg.zip",
+                vfstest::MapFile::from(archive(&[(
+                    "pkg/index.d.ts",
+                    b"export declare const zipValue: 1;",
+                )])),
+            ),
+            ("/outside/secret.d.ts", vfstest::MapFile::from("export declare const secret: 1;")),
+        ],
+        true,
+    );
+    let fs = PnpVfs::new(base);
+    let virtual_path = "/project/packages/sub/__virtual__/pkg-virtual-123456/1/pkg/index.d.ts";
+
+    assert!(fs.file_exists(virtual_path));
+    assert_eq!(fs.read_file(virtual_path).as_deref(), Some("export declare const value: 1;"));
+    assert_eq!(fs.realpath(virtual_path), virtual_path);
+    let virtual_zip_path =
+        "/project/packages/sub/__virtual__/pkg-virtual-123456/1/pkg.zip/pkg/index.d.ts";
+    assert_eq!(
+        fs.read_file(virtual_zip_path).as_deref(),
+        Some("export declare const zipValue: 1;")
+    );
+    assert_eq!(fs.realpath(virtual_zip_path), virtual_zip_path);
+
+    // A `..` segment inside the subpath is rejected rather than normalized away: joining and
+    // normalizing instead would reach the real /project/secret.d.ts outside the virtual root.
+    for escape in [
+        "/project/packages/__virtual__/pkg-virtual-123456/0/../secret.d.ts",
+        "/project/packages/sub/__virtual__/pkg-virtual-123456/1/../secret.d.ts",
+    ] {
+        assert!(!fs.file_exists(escape), "{escape} escaped its virtual root");
+        assert_eq!(fs.read_file(escape), None);
+    }
+}
+
+#[test]
+fn clear_cache_reloads_changed_archives() {
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let directory = std::env::temp_dir().join(format!("tsrs-pnpvfs-{}-{id}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let zip_file = directory.join("pkg.zip");
+    let zip_path = zip_file.to_string_lossy().into_owned();
+    let entry_path = format!("{zip_path}/pkg/index.d.ts");
+    std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"old")])).unwrap();
+    let fs = PnpVfs::new(osvfs::fs());
+
+    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("old"));
+    std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"new")])).unwrap();
+    // A rewritten archive is read again without any explicit invalidation.
+    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("new"));
+
+    // The cache is dropped when it is asked to be: replaced under the size and modification time the
+    // overlay already read, the archive keeps serving its cached readers until `clear_cache`.
+    std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"old")])).unwrap();
+    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("old"));
+    let stamp = std::fs::metadata(&zip_file).unwrap();
+    std::fs::write(&zip_file, archive(&[("pkg/index.d.ts", b"new")])).unwrap();
+    assert_eq!(
+        std::fs::metadata(&zip_file).unwrap().len(),
+        stamp.len(),
+        "the replacement must keep the archive's size for the staleness case"
+    );
+    std::fs::File::options()
+        .write(true)
+        .open(&zip_file)
+        .unwrap()
+        .set_modified(stamp.modified().unwrap())
+        .unwrap();
+
+    assert_eq!(
+        fs.read_file(&entry_path).as_deref(),
+        Some("old"),
+        "an archive the file system reports unchanged stays cached"
+    );
+    fs.clear_cache();
+    assert_eq!(fs.read_file(&entry_path).as_deref(), Some("new"));
+
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -20,4 +20,5 @@ mod vfsmatch {
 mod vfstest {
     mod vfstest_test;
 }
+mod pnpvfs_test;
 mod walkdir_test;

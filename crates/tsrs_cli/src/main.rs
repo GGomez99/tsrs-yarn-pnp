@@ -111,6 +111,12 @@ fn main() -> std::process::ExitCode {
         }
         _ => {}
     }
+    // An empty command line does nothing, as the reference's does: its `run` hands the empty argument
+    // list to the command line and returns at once, printing nothing, even in a directory whose
+    // `tsconfig.json` covers the tree — keeping bare startup probes trivial before an LSP session.
+    if args.is_empty() {
+        return std::process::ExitCode::SUCCESS;
+    }
     let status =
         signals::run_with_signals(512 << 20, tsc::ExitStatus::NotImplemented as i32, move |ctx| {
             let sys: &'static sys::OsSys = Box::leak(Box::new(sys::new_system()));
