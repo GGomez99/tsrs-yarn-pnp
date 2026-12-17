@@ -27,6 +27,7 @@ mod printing_test;
 mod program_test;
 mod projecthandle_test;
 mod raw_options_test;
+mod requestfs_ancestors_test;
 mod requestfs_differential;
 mod requestfs_rebase_test;
 mod requestfs_test;
