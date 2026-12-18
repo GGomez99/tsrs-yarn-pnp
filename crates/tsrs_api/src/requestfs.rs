@@ -111,7 +111,7 @@ pub fn ancestors(path: &str) -> Vec<Path> {
 pub fn for_each_ancestor(path: &str, mut visit: impl FnMut(&str) -> bool) {
     let root = tspath::get_root_length(path);
     let rest = &path[root..];
-    if path.contains('\\') || rest.contains("//") || rest.ends_with('/') {
+    if path.contains('\\') || rest.starts_with('/') || rest.contains("//") || rest.ends_with('/') {
         for a in ancestors(path) {
             if !visit(&a) {
                 return;

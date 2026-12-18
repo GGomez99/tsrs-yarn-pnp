@@ -542,8 +542,8 @@ export * from './sub2';
     );
 }
 
-#[test]
-fn api_close_projects_keeps_cached_disk_files_under_budget() {
+// Whether closing pkg-a while opening pkg-b keeps pkg-a's cached disk file, with the given file cache budget.
+fn close_keeps_cached_disk_file(budget: usize) -> bool {
     let session = setup_with_file_cache_budget(
         &[
             ("/pkg-a/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
@@ -551,7 +551,7 @@ fn api_close_projects_keeps_cached_disk_files_under_budget() {
             ("/pkg-b/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
             ("/pkg-b/src/b.ts", "export const b = 1;"),
         ],
-        1 << 20,
+        budget,
     );
     let open = |open: &str, close: Option<&str>| {
         session
@@ -569,9 +569,17 @@ fn api_close_projects_keeps_cached_disk_files_under_budget() {
     open("/pkg-a/tsconfig.json", None);
     let snapshot = open("/pkg-b/tsconfig.json", Some("/pkg-a/tsconfig.json"));
     assert!(snapshot.has_cached_disk_file("/pkg-b/src/b.ts"));
-    assert!(
-        snapshot.has_cached_disk_file("/pkg-a/src/a.ts"),
-        "closing pkg-a under the budget should keep its cached disk files"
-    );
+    let kept = snapshot.has_cached_disk_file("/pkg-a/src/a.ts");
     session.close();
+    kept
+}
+
+#[test]
+fn api_close_projects_keeps_cached_disk_files_under_budget() {
+    assert!(close_keeps_cached_disk_file(1 << 20));
+}
+
+#[test]
+fn api_close_projects_sweeps_cached_disk_files_over_budget() {
+    assert!(!close_keeps_cached_disk_file(1));
 }

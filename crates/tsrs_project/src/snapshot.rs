@@ -1254,9 +1254,12 @@ impl Snapshot {
 /// Whether the cached disk files' text passes `budget` bytes (`SessionOptions::api_file_cache_budget`). A CI type check
 /// closes a project on every update; sweeping each time made every project read its files from disk again.
 fn file_cache_over_budget(fs: &crate::snapshotfs::SnapshotFSBuilder, budget: usize) -> bool {
+    if budget == 0 {
+        return true;
+    }
     let mut bytes = 0usize;
-    fs.cache_files.range(|entry| {
-        bytes += entry.value().map_or(0, |file| file.base.content.len());
+    fs.cache_files.range_values(|_, file| {
+        bytes = bytes.saturating_add(file.base.content.len());
         bytes <= budget
     });
     bytes > budget

@@ -177,9 +177,9 @@ impl Session {
                 // `TSRS_API_FILE_CACHE_BUDGET_MB`, default 2 GiB.
                 api_file_cache_budget: std::env::var("TSRS_API_FILE_CACHE_BUDGET_MB")
                     .ok()
-                    .and_then(|mb| mb.parse::<usize>().ok())
+                    .and_then(|mb| mb.trim().parse::<usize>().ok())
                     .unwrap_or(2048)
-                    << 20,
+                    .saturating_mul(1 << 20),
             }),
             fs: options.fs,
             pnp_api,
