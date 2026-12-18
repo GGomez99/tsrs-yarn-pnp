@@ -16,7 +16,12 @@ pub trait FS: Send + Sync {
     // If the file fails to be read, the result is None.
     fn read_file(&self, path: &str) -> Option<String>;
 
-    /// Reads a file without decoding its contents as text.
+    /// Reads raw bytes from a file without decoding its contents as text.
+    ///
+    /// The default implementation delegates to `read_file` and is NOT binary-safe for
+    /// non-UTF-8 files such as zip archives (invalid UTF-8 sequences may be replaced with
+    /// U+FFFD or rejected). Any `FS` implementation wrapped by `PnpVfs` or forwarding to
+    /// an underlying `FS` MUST override this method to return exact bytes.
     fn read_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
         self.read_file(path).map(String::into_bytes)
     }

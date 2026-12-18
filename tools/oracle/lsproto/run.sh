@@ -22,7 +22,8 @@ mkdir -p "$OUT"
 # as they were instead of refreshing one and leaving the other stale.
 EXCLUDED_ZIP_INPUTS='zip://'
 GENERATED_FILENAMES=$(mktemp)
-trap 'rm -f "$GENERATED_FILENAMES"' EXIT
+TMP=$(mktemp)
+trap 'rm -f "$GENERATED_FILENAMES" "$TMP" "$TMP.out"' EXIT
 "$BIN/tsrs-oracle-lsproto" filename < "$HERE/uris.txt" > "$GENERATED_FILENAMES"
 EXCLUDED=$(grep '^zip:' "$GENERATED_FILENAMES" | cut -f1 || true)
 if [ "$EXCLUDED" != "$EXCLUDED_ZIP_INPUTS" ]; then
@@ -33,8 +34,6 @@ if [ "$EXCLUDED" != "$EXCLUDED_ZIP_INPUTS" ]; then
 fi
 grep -v '^zip:' "$GENERATED_FILENAMES" > "$OUT/filename.txt"
 
-TMP=$(mktemp)
-trap 'rm -f "$TMP" "$TMP.out"' EXIT
 { "$BIN/tsrs-oracle-lsproto" gen 1 2 | node "$HERE/mutate.mjs"; cat "$HERE/edge_cases.txt"; } > "$TMP"
 "$BIN/tsrs-oracle-lsproto" check < "$TMP" > "$TMP.out"
 paste "$TMP" "$TMP.out" > "$OUT/oracle.txt"

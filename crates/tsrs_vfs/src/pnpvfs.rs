@@ -10,7 +10,8 @@ use zip::ZipArchive;
 
 use crate::{Entries, FS, FileInfo, FileMode};
 
-/// Default raw-zip byte budget for `PnpVfs`'s archive cache (128 MiB).
+/// Default raw-zip byte budget for `PnpVfs`'s archive cache (128 MiB; counts raw zip bytes
+/// only, and `ZipCache::insert` always retains at least the most recently loaded archive).
 const DEFAULT_MAX_ZIP_CACHE_BYTES: usize = 128 << 20;
 
 #[derive(Default)]
@@ -33,6 +34,8 @@ impl ZipCache {
         }
         self.total_bytes = self.total_bytes.saturating_add(archive.byte_size);
 
+        // Always keep at least the newly inserted archive (including when a single archive
+        // exceeds `max_bytes` or `max_bytes == 0`) so back-to-back lookups inside it hit cache.
         while self.total_bytes > max_bytes && self.entries.len() > 1 {
             let victim = self
                 .entries
@@ -112,7 +115,8 @@ impl<F: FS> PnpVfs<F> {
                 existing.touch(&self.access_clock);
                 return Some(Arc::clone(existing));
             }
-            // Another thread already inserted a different revision; avoid clobbering it with a stale load.
+            // Re-stat under the write lock to close the TOCTOU window against a concurrent on-disk
+            // archive replacement before publishing a potentially stale load over a fresher entry.
             if archive_stamp(&self.fs, path) != stamp {
                 return Some(archive);
             }

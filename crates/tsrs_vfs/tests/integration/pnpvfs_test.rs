@@ -518,3 +518,80 @@ fn clear_cache_during_inflight_load_does_not_poison_cache() {
     // Subsequent read must observe "new", not the stale "old" archive that finished after clear_cache.
     assert_eq!(fs.read_file("/pkg.zip/pkg/index.d.ts").as_deref(), Some("new"));
 }
+
+#[test]
+fn zero_or_undersized_budget_retains_most_recent_single_archive() {
+    use std::sync::{Arc, Mutex};
+    use rustc_hash::FxHashMap;
+
+    struct CountingFs<F: FS> {
+        inner: F,
+        reads: Arc<Mutex<FxHashMap<String, usize>>>,
+    }
+    impl<F: FS> FS for CountingFs<F> {
+        fn use_case_sensitive_file_names(&self) -> bool {
+            self.inner.use_case_sensitive_file_names()
+        }
+        fn file_exists(&self, path: &str) -> bool {
+            self.inner.file_exists(path)
+        }
+        fn read_file(&self, path: &str) -> Option<String> {
+            self.inner.read_file(path)
+        }
+        fn read_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+            *self.reads.lock().unwrap().entry(path.to_string()).or_default() += 1;
+            self.inner.read_file_bytes(path)
+        }
+        fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
+            self.inner.write_file(path, data)
+        }
+        fn append_file(&self, path: &str, data: &str) -> Result<(), String> {
+            self.inner.append_file(path, data)
+        }
+        fn remove(&self, path: &str) -> Result<(), String> {
+            self.inner.remove(path)
+        }
+        fn chtimes(
+            &self,
+            path: &str,
+            a: std::time::SystemTime,
+            m: std::time::SystemTime,
+        ) -> Result<(), String> {
+            self.inner.chtimes(path, a, m)
+        }
+        fn directory_exists(&self, path: &str) -> bool {
+            self.inner.directory_exists(path)
+        }
+        fn get_accessible_entries(&self, path: &str) -> tsrs_vfs::Entries {
+            self.inner.get_accessible_entries(path)
+        }
+        fn stat(&self, path: &str) -> Option<tsrs_vfs::FileInfo> {
+            self.inner.stat(path)
+        }
+        fn realpath(&self, path: &str) -> String {
+            self.inner.realpath(path)
+        }
+    }
+
+    let zip_a = archive(&[("a/index.d.ts", b"export const a = 1;")]);
+    let zip_b = archive(&[("b/index.d.ts", b"export const b = 2;")]);
+    let base = vfstest::from_map([("/a.zip", zip_a), ("/b.zip", zip_b)], true);
+    let reads = Arc::new(Mutex::new(FxHashMap::default()));
+    // Budget 0 is smaller than any archive; the entries.len() > 1 invariant keeps 1 entry cached.
+    let fs = PnpVfs::with_max_cache_bytes(
+        CountingFs { inner: base, reads: Arc::clone(&reads) },
+        0,
+    );
+
+    assert_eq!(fs.read_file("/a.zip/a/index.d.ts").as_deref(), Some("export const a = 1;"));
+    assert_eq!(fs.read_file("/a.zip/a/index.d.ts").as_deref(), Some("export const a = 1;"));
+    // Loading b.zip evicts a.zip, leaving only b.zip cached.
+    assert_eq!(fs.read_file("/b.zip/b/index.d.ts").as_deref(), Some("export const b = 2;"));
+    assert_eq!(fs.read_file("/b.zip/b/index.d.ts").as_deref(), Some("export const b = 2;"));
+    // Reading a.zip again must reload it because b.zip evicted it.
+    assert_eq!(fs.read_file("/a.zip/a/index.d.ts").as_deref(), Some("export const a = 1;"));
+
+    let counts = reads.lock().unwrap();
+    assert_eq!(counts.get("/a.zip").copied(), Some(2), "a.zip should stay cached until b.zip evicts it");
+    assert_eq!(counts.get("/b.zip").copied(), Some(1), "b.zip should stay cached across repeated reads");
+}

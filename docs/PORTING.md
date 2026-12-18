@@ -28,7 +28,7 @@ Use them consistently across crates.
 | binder                                                                  | `tsrs_binder`     |
 | vfs (+ osvfs, cachedvfs), bundled                                       | `tsrs_vfs`        |
 | module, packagejson, symlinks                                           | `tsrs_module`     |
-| pnp (Yarn Plug'n'Play; ported from unmerged microsoft/TypeScript#63919)  | `tsrs_pnp`        |
+| pnp (Yarn Plug'n'Play; ported from unmerged microsoft/TypeScript#63919, authored by this port's author) | `tsrs_pnp` |
 | tsoptions                                                               | `tsrs_tsoptions`  |
 | checker, evaluator                                                      | `tsrs_checker`    |
 | transformers/declarations                                               | `tsrs_declarations` |
