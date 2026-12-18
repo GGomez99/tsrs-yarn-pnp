@@ -33,10 +33,7 @@ fn diag_codes(v: &Value) -> Vec<i64> {
 }
 
 fn diag_code_and_pos(v: &Value) -> Vec<(i64, u64)> {
-    arr(v)
-        .iter()
-        .map(|d| (num_of(get(d, "code")) as i64, num_of(get(d, "pos"))))
-        .collect()
+    arr(v).iter().map(|d| (num_of(get(d, "code")) as i64, num_of(get(d, "pos")))).collect()
 }
 
 fn snapshot_id(r: &Value) -> u64 {
@@ -87,11 +84,17 @@ fn api_stays_eager_by_default_and_under_fast_alone() {
     );
 
     let dir = TempDir::new("lazydts_api_eager_default");
-    let dts = dir.write("types.d.ts", "export interface Foo { a: number; b: string; }
-");
-    dir.write("index.ts", "import type { Foo } from './types';
+    let dts = dir.write(
+        "types.d.ts",
+        "export interface Foo { a: number; b: string; }
+",
+    );
+    dir.write(
+        "index.ts",
+        "import type { Foo } from './types';
 export const x: Foo = { a: 1, b: 'ok' };
-");
+",
+    );
     let cfg = dir.write(
         "tsconfig.json",
         r#"{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"noLib":true},"include":["index.ts","types.d.ts"]}"#,
@@ -106,11 +109,8 @@ export const x: Foo = { a: 1, b: 'ok' };
     let r = call(&s, "createSnapshot", &format!(r#"{{"openProjects":[{}]}}"#, quote(&cfg)));
     let snap = snapshot_id(&r);
     let proj = project_handle_for_config(&r, &cfg);
-    let sem = call(
-        &s,
-        "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap},"project":{proj}}}"#),
-    );
+    let sem =
+        call(&s, "getSemanticDiagnostics", &format!(r#"{{"snapshot":{snap},"project":{proj}}}"#));
     assert!(arr(&sem).is_empty(), "expected 0 diagnostics, got {}", json::marshal(&sem).unwrap());
     let sf = call(
         &s,
@@ -134,7 +134,10 @@ fn api_stays_eager_with_no_env_vars() {
     assert!(!tsrs_compiler::lazy_dts_api_allowed());
     let dir = TempDir::new("lazydts_api_no_env");
     let _s = session(&dir.dir(), false);
-    assert!(!probe_dts_creates_lazy_lists(), "Session::new must keep .d.ts parsing eager by default");
+    assert!(
+        !probe_dts_creates_lazy_lists(),
+        "Session::new must keep .d.ts parsing eager by default"
+    );
 }
 
 #[test]
@@ -251,11 +254,8 @@ export const x: SharedUsed = { id: 1, label: 'a' };
     let r1 = call(&s, "createSnapshot", &format!(r#"{{"openProjects":[{}]}}"#, quote(&pkg1_cfg)));
     let snap1 = snapshot_id(&r1);
     let proj1 = project_handle_for_config(&r1, &pkg1_cfg);
-    let sem1 = call(
-        &s,
-        "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap1},"project":{proj1}}}"#),
-    );
+    let sem1 =
+        call(&s, "getSemanticDiagnostics", &format!(r#"{{"snapshot":{snap1},"project":{proj1}}}"#));
     let codes1 = diag_codes(&sem1);
     assert!(codes1.contains(&2322), "expected TS2322 on bad SharedUsed assignment, got {codes1:?}");
 
@@ -350,12 +350,13 @@ export const x: SharedUsed = { id: 1, label: 'a' };
     let proj2 = project_handle_for_config(&r2, &pkg2_cfg);
     call(&s, "release", &format!(r#"{{"snapshot":{snap1}}}"#));
 
-    let sem2 = call(
-        &s,
-        "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap2},"project":{proj2}}}"#),
+    let sem2 =
+        call(&s, "getSemanticDiagnostics", &format!(r#"{{"snapshot":{snap2},"project":{proj2}}}"#));
+    assert!(
+        arr(&sem2).is_empty(),
+        "expected 0 diagnostics in pkg2, got {}",
+        json::marshal(&sem2).unwrap()
     );
-    assert!(arr(&sem2).is_empty(), "expected 0 diagnostics in pkg2, got {}", json::marshal(&sem2).unwrap());
     let sf_shared = call(
         &s,
         "getSourceFile",
@@ -378,11 +379,8 @@ export const x: SharedUsed = { id: 1, label: 'a' };
     let proj3 = project_handle_for_config(&r3, &pkg3_cfg);
     call(&s, "release", &format!(r#"{{"snapshot":{snap2}}}"#));
 
-    let sem3 = call(
-        &s,
-        "getSemanticDiagnostics",
-        &format!(r#"{{"snapshot":{snap3},"project":{proj3}}}"#),
-    );
+    let sem3 =
+        call(&s, "getSemanticDiagnostics", &format!(r#"{{"snapshot":{snap3},"project":{proj3}}}"#));
     let codes3 = diag_codes(&sem3);
     assert!(
         codes3.contains(&2300),
@@ -425,8 +423,11 @@ fn lazy_dts_bind_diagnostics_preserve_exact_source_order() {
 ",
         ),
     );
-    dir.write("index.ts", "export {};
-");
+    dir.write(
+        "index.ts",
+        "export {};
+",
+    );
     let cfg = dir.write(
         "tsconfig.json",
         r#"{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"noLib":true},"include":["index.ts","ordered.d.ts"]}"#,
@@ -575,7 +576,10 @@ fn lazy_dts_forced_members_and_diagnostics_live_in_file_region_and_free_with_it(
     // Releasing the ParseCache lease drops the file Region, freeing both the file and forced data.
     drop(file_region);
     lease.release();
-    assert!(Region::containing(file_addr).is_none(), "file Region must be freed on ParseCache eviction");
+    assert!(
+        Region::containing(file_addr).is_none(),
+        "file Region must be freed on ParseCache eviction"
+    );
     for addr in member_addrs.iter().chain(diag_addrs.iter()) {
         assert!(
             Region::containing(*addr).is_none(),
@@ -584,16 +588,7 @@ fn lazy_dts_forced_members_and_diagnostics_live_in_file_region_and_free_with_it(
     }
 }
 
-#[test]
-fn lazy_dts_forced_members_survive_mutated_reloads_and_poison() {
-    if !crate::isolated::in_child_with_env_cleared(
-        "lazy_dts_test::lazy_dts_forced_members_survive_mutated_reloads_and_poison",
-        &[("TSRS_FAST", "1"), ("TSRS_LAZY_DTS", "1")],
-        &[],
-    ) {
-        return;
-    }
-
+fn run_mutated_reloads_check() {
     let dir = TempDir::new("lazydts_region");
     let cfg = dir.write(
         "tsconfig.json",
@@ -602,24 +597,17 @@ fn lazy_dts_forced_members_survive_mutated_reloads_and_poison() {
     let s = session(&dir.dir(), false);
 
     // Open, typecheck (forcing Big's lazy list into lib.d.ts's file region), release, and repeat
-    // with mutated content so the previous file region is evicted and poisoned under TSRS_ARENA_POISON=1.
+    // with mutated content so the previous file region is evicted (and poisoned when TSRS_ARENA_POISON=1).
     let mut prev_snap: Option<u64> = None;
     for i in 0..3 {
         dir.write(
             "lib.d.ts",
-            &format!("export interface Big {{
-  a: string;
-  b: number;
-  v{i}: boolean;
-}}
-"),
+            &format!("export interface Big {{\n  a: string;\n  b: number;\n  v{i}: boolean;\n}}\n"),
         );
         dir.write(
             "index.ts",
             &format!(
-                "import type {{ Big }} from './lib';
-export const x: Big = {{ a: 's', b: 1, v{i}: true }};
-"
+                "import type {{ Big }} from './lib';\nexport const x: Big = {{ a: 's', b: 1, v{i}: true }};\n"
             ),
         );
         let r = call(&s, "createSnapshot", &format!(r#"{{"openProjects":[{}]}}"#, quote(&cfg)));
@@ -633,9 +621,182 @@ export const x: Big = {{ a: 's', b: 1, v{i}: true }};
             "getSemanticDiagnostics",
             &format!(r#"{{"snapshot":{snap},"project":{proj}}}"#),
         );
-        assert!(arr(&sem).is_empty(), "round {i} unexpected diags: {}", json::marshal(&sem).unwrap());
+        assert!(
+            arr(&sem).is_empty(),
+            "round {i} unexpected diags: {}",
+            json::marshal(&sem).unwrap()
+        );
     }
     if let Some(p) = prev_snap {
         call(&s, "release", &format!(r#"{{"snapshot":{p}}}"#));
     }
+}
+
+#[test]
+fn lazy_dts_forced_members_survive_mutated_reloads() {
+    if !crate::isolated::in_child_with_env_cleared(
+        "lazy_dts_test::lazy_dts_forced_members_survive_mutated_reloads",
+        &[("TSRS_FAST", "1"), ("TSRS_LAZY_DTS", "1")],
+        &["TSRS_ARENA_POISON"],
+    ) {
+        return;
+    }
+    run_mutated_reloads_check();
+}
+
+#[test]
+fn lazy_dts_forced_members_survive_mutated_reloads_and_poison() {
+    if !crate::isolated::in_child_with_env_cleared(
+        "lazy_dts_test::lazy_dts_forced_members_survive_mutated_reloads_and_poison",
+        &[("TSRS_FAST", "1"), ("TSRS_LAZY_DTS", "1"), ("TSRS_ARENA_POISON", "1")],
+        &[],
+    ) {
+        return;
+    }
+    run_mutated_reloads_check();
+}
+
+#[test]
+fn lazy_dts_api_eager_and_lazy_modes_match_diagnostics_and_source_file() {
+    const ROLE: &str = "TSRS_PARITY_ROLE";
+    const DIR: &str = "TSRS_PARITY_DIR";
+    const OUT: &str = "TSRS_PARITY_OUT";
+
+    if let Ok(role) = std::env::var(ROLE) {
+        let root = std::env::var(DIR).unwrap();
+        let out_path = std::env::var(OUT).unwrap();
+        let cfg_skip = format!("{root}/skip/tsconfig.json");
+        let cfg_check = format!("{root}/check/tsconfig.json");
+        let dts_path = format!("{root}/shared/types.d.ts");
+
+        let s = session(&root, false);
+        let expect_lazy = role == "lazy";
+        assert_eq!(
+            probe_dts_creates_lazy_lists(),
+            expect_lazy,
+            "role={role} lazy_dts state mismatch"
+        );
+
+        let r = call(
+            &s,
+            "createSnapshot",
+            &format!(r#"{{"openProjects":[{},{}]}}"#, quote(&cfg_skip), quote(&cfg_check)),
+        );
+        let snap = snapshot_id(&r);
+        let p_skip = project_handle_for_config(&r, &cfg_skip);
+        let p_check = project_handle_for_config(&r, &cfg_check);
+
+        let sem_skip = diag_code_and_pos(&call(
+            &s,
+            "getSemanticDiagnostics",
+            &format!(r#"{{"snapshot":{snap},"project":{p_skip}}}"#),
+        ));
+        let bind_skip = diag_code_and_pos(&call(
+            &s,
+            "getBindDiagnostics",
+            &format!(r#"{{"snapshot":{snap},"project":{p_skip},"fileName":{}}}"#, quote(&dts_path)),
+        ));
+        let sem_check = diag_code_and_pos(&call(
+            &s,
+            "getSemanticDiagnostics",
+            &format!(r#"{{"snapshot":{snap},"project":{p_check}}}"#),
+        ));
+        let bind_check = diag_code_and_pos(&call(
+            &s,
+            "getBindDiagnostics",
+            &format!(
+                r#"{{"snapshot":{snap},"project":{p_check},"fileName":{}}}"#,
+                quote(&dts_path)
+            ),
+        ));
+        let sf = call(
+            &s,
+            "getSourceFile",
+            &format!(
+                r#"{{"snapshot":{snap},"project":{p_skip},"fileName":{},"encodingFormat":"json"}}"#,
+                quote(&dts_path)
+            ),
+        );
+        call(&s, "release", &format!(r#"{{"snapshot":{snap}}}"#));
+
+        let payload = format!(
+            "sem_skip={sem_skip:?}\nbind_skip={bind_skip:?}\nsem_check={sem_check:?}\nbind_check={bind_check:?}\nsf={}\n",
+            json::marshal(&sf).unwrap()
+        );
+        std::fs::write(&out_path, payload).unwrap();
+        return;
+    }
+
+    let dir = TempDir::new("lazydts_parity");
+    dir.write(
+        "shared/types.d.ts",
+        concat!(
+            "export declare function before(x: number, x: string): void;\n",
+            "export interface First {\n",
+            "  id: number;\n",
+            "  m1(a: number, a: string): void;\n",
+            "}\n",
+            "export declare class Widget {\n",
+            "  label: string;\n",
+            "  run(v: number, v: string): boolean;\n",
+            "}\n",
+            "export type Box = { tag: string; dup(k: number, k: string): void };\n",
+            "export declare function after(z: number, z: string): void;\n",
+        ),
+    );
+    dir.write(
+        "skip/index.ts",
+        "import type { First, Widget, Box } from '../shared/types';\n\
+         export const ok: First = { id: 1, m1() {} };\n\
+         export declare const w: Widget;\n\
+         export const bad: number = w.label;\n\
+         export const b: Box = { tag: 'x', dup() {} };\n",
+    );
+    dir.write(
+        "skip/tsconfig.json",
+        r#"{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"noLib":true},"include":["index.ts","../shared/types.d.ts"]}"#,
+    );
+    dir.write(
+        "check/index.ts",
+        "import type { First } from '../shared/types';\n\
+         export const bad: First = { id: 'wrong', m1() {} };\n",
+    );
+    dir.write(
+        "check/tsconfig.json",
+        r#"{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"noLib":true},"include":["index.ts","../shared/types.d.ts"]}"#,
+    );
+
+    let run_role = |role: &str, lazy_env: Option<&str>| -> String {
+        let out_file = format!("{}/{role}.out", dir.dir());
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "lazy_dts_test::lazy_dts_api_eager_and_lazy_modes_match_diagnostics_and_source_file",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ROLE, role)
+        .env(DIR, dir.dir())
+        .env(OUT, &out_file)
+        .env_remove("TSRS_FAST")
+        .env_remove("TSRS_LAZY_DTS");
+        if let Some(val) = lazy_env {
+            cmd.env("TSRS_LAZY_DTS", val);
+        }
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "role={role} failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed;"), "role={role} did not run:\n{stdout}");
+        std::fs::read_to_string(&out_file).unwrap()
+    };
+
+    let eager = run_role("eager", None);
+    let lazy = run_role("lazy", Some("1"));
+    assert!(eager.contains("(2300,"), "expected TS2300 bind diagnostics in fixture:\n{eager}");
+    assert!(eager.contains("(2322,"), "expected TS2322 semantic diagnostics in fixture:\n{eager}");
+    assert_eq!(eager, lazy, "default eager and opted-in TSRS_LAZY_DTS=1 --api outputs must match");
 }

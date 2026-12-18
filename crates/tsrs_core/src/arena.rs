@@ -978,8 +978,10 @@ impl Region {
 
     /// An unregistered region: like `new`, but its chunks are not in the
     /// registry, so `containing` never returns it and creating or freeing it takes no global lock. Lazily filled data
-    /// of an object inside it (`enter_owner`) goes to the current target, the region itself while it is entered. A
-    /// process with only scratch regions (the CLI) keeps `enter_owner` / `enter_table_owner` free.
+    /// of an object inside it (`enter_owner`) goes to the current target, the region itself while it is entered; for
+    /// objects outside it while entered, `enter_owner` / `enter_table_owner` escape and pause the scratch region so
+    /// nested escapes stay on the owner's target. Outside any scratch region, a process with no registered regions
+    /// keeps `enter_owner` / `enter_table_owner` free.
     /// Use `enter_scratch` for temporary data whose escaping caches must survive the region. A request that owns
     /// all cached data may use `enter` directly, retaining every participating region until all consumers are gone.
     pub fn new_scratch(first_chunk: usize) -> Region {
@@ -1331,8 +1333,10 @@ pub fn enter_thread_arena() -> RegionScope {
 /// object, such as a source file's `JSDoc` cache, must live and die with that object, not with the checker
 /// that happens to fill it).
 ///
-/// An object outside every region gets the thread's own arena. No scope (and no cost beyond one load) while
-/// no region exists, as in the CLI.
+/// An object outside every region gets the thread's own arena. While the returned scope is active, any
+/// enclosing scratch region is paused so nested `escape_scratch` / `escape_for_diagnostic` calls keep allocating
+/// into the owner's target instead of escaping past it. When no registered region exists and no scratch region
+/// is active on this thread, returns `None` after reading `ANY_REGION` and the thread-local scratch slot.
 #[inline]
 pub fn enter_owner(addr: usize) -> Option<RegionScope> {
     if !ANY_REGION.load(Ordering::Relaxed) {
@@ -1501,7 +1505,9 @@ fn current_target() -> *const Arena {
     if cur.is_null() { std::ptr::from_ref::<Arena>(crate::ptr::own_arena()) } else { cur }
 }
 
-/// `escape_scratch` unless the object at `addr` lives in the scratch region (`enter_owner` without registered regions).
+/// Escapes and pauses the enclosing scratch region unless `addr` lies in it (`enter_owner` /
+/// `enter_table_owner` when no registered region exists), so nested `escape_scratch` /
+/// `escape_for_diagnostic` calls stay on the escaped target.
 #[inline]
 fn escape_scratch_unless_inside(addr: usize) -> Option<RegionScope> {
     if scratch_arena().is_null() || scratch_contains(addr) {

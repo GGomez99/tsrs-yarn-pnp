@@ -13,6 +13,7 @@ pub fn in_child(test: &str) -> bool {
 }
 
 /// `in_child`, with `env` set in the child process.
+#[cfg(unix)]
 pub fn in_child_with_env(test: &str, env: &[(&str, &str)]) -> bool {
     in_child_with_env_cleared(test, env, &[])
 }

@@ -456,6 +456,10 @@ fn large_region_growth_reuses_standard_slabs() {
     use rustc_hash::FxHashSet;
     use tsrs_core::arena::Region;
 
+    if !crate::isolated::in_child("arena_test::large_region_growth_reuses_standard_slabs") {
+        return;
+    }
+
     if std::env::var_os("TSRS_ARENA_POISON").is_some_and(|v| v == "1") {
         return;
     }
