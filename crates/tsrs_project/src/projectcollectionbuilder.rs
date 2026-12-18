@@ -421,6 +421,8 @@ impl ProjectCollectionBuilder {
                     self.delete_project(&ProjectEntry::Configured(entry), logger);
                 }
             }
+            // Not in Go: Go (projectcollectionbuilder.go:198-275) does not call `Cleanup()` after
+            // `CloseProjects`; this changes cache retention only, not any result.
             self.config_file_registry_builder.cleanup();
         }
 

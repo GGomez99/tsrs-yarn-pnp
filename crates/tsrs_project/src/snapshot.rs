@@ -452,7 +452,7 @@ impl Snapshot {
         self.fs.get_file(file_name)
     }
 
-    /// Reports whether `file_name` currently has an entry in the snapshot's cached disk file map.
+    /// For testing: reports whether `file_name` currently has an entry in the snapshot's cached disk file map.
     pub fn has_cached_disk_file(&self, file_name: &str) -> bool {
         let path = (self.host.to_path)(file_name);
         self.fs.cache_files.contains_key(&path)
@@ -833,6 +833,8 @@ impl Snapshot {
 
         // Clean cached files not touched by any open project on file open, close, delete,
         // API project close, or when explicitly requested (e.g. by an idle timer).
+        // Not in Go: Go (snapshot.go:620) does not trigger `shouldCleanFileCache` on `CloseProjects`;
+        // this changes cache retention only, not any result.
         let closed_projects = change
             .api_request
             .as_ref()
