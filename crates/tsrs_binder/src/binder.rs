@@ -123,12 +123,16 @@ pub fn enable_lazy_dts() {
 }
 
 /// The first reader of a deferred lazy list (any thread, after the file was bound): binds its members with the
-/// binder state recorded at the list. Its bind diagnostics and symbol count are dropped: the CLI does not report bind
-/// diagnostics of files it does not check (only lists of such files are lazy), and `--extendedDiagnostics` counts only
-/// the symbols of lists bound while their file was bound (lists bound here, on first read, are not counted).
+/// binder state recorded at the list. Its bind diagnostics stay on the list, for a later check or
+/// `getBindDiagnostics` of the file. Its symbol count is dropped: `--extendedDiagnostics` counts only the symbols of
+/// lists bound while their file was bound (lists bound here, on first read, are not counted).
 fn bind_lazy_list(record: &LazyNodeList, file: P<SourceFile>, nodes: &'static [P<Node>]) {
     let ctx = record.bind_context().expect("a deferred list's binder state");
-    Binder::new_for_lazy_list(file, &ctx).bind_each(nodes);
+    let mut b = Binder::new_for_lazy_list(file, &ctx);
+    b.bind_each(nodes);
+    if !b.bind_diagnostics.is_empty() {
+        record.set_bind_diagnostics(tsrs_core::alloc_slice(&b.bind_diagnostics));
+    }
 }
 
 fn new_flow_node_value(

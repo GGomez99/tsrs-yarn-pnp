@@ -247,7 +247,19 @@ pub fn new_parse_cache(options: RefCountCacheOptions) -> ParseCache {
 // private monorepo: 7.8x on average). Regions grow by a quarter when this is exceeded, and the region is trimmed to
 // what it used after binding.
 fn file_region_first_chunk(text_len: usize) -> usize {
-    text_len.saturating_mul(10).saturating_add(4 << 10).min(64 << 20)
+    // Keep medium files under the 256 KiB slab-carve threshold so they pack into 1 MiB cached slabs
+    // and trim cleanly; larger files start at 1 MiB (the slab cache size) unless source text itself
+    // exceeds it.
+    const MAX_CARVED: usize = 256 << 10;
+    const SLAB_SIZE: usize = 1 << 20;
+    let est = text_len.saturating_mul(10).saturating_add(4 << 10);
+    if est <= MAX_CARVED {
+        est
+    } else if text_len.saturating_add(16 << 10) <= MAX_CARVED {
+        MAX_CARVED
+    } else {
+        text_len.saturating_add(64 << 10).clamp(SLAB_SIZE, 64 << 20)
+    }
 }
 
 // parsecache.go:84 (Go embeds the *RefCountCache; the methods below delegate to it.)
