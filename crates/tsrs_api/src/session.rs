@@ -138,7 +138,7 @@ pub struct Session {
 impl Session {
     /// Go `NewStandaloneSession`.
     pub fn new(options: SessionOptions) -> Arc<Session> {
-        if tsrs_compiler::lazy_dts_allowed() {
+        if tsrs_compiler::lazy_dts_api_allowed() {
             tsrs_compiler::enable_lazy_dts();
         }
         let init = tsrs_project::SessionInit {

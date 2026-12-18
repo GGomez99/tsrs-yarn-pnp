@@ -14,15 +14,20 @@ pub fn in_child(test: &str) -> bool {
 
 /// `in_child`, with `env` set in the child process.
 pub fn in_child_with_env(test: &str, env: &[(&str, &str)]) -> bool {
+    in_child_with_env_cleared(test, env, &[])
+}
+
+/// `in_child`, removing `remove` and setting `env` in the child process.
+pub fn in_child_with_env_cleared(test: &str, env: &[(&str, &str)], remove: &[&str]) -> bool {
     if std::env::var_os(CHILD).is_some_and(|name| name == test) {
         return true;
     }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, test)
-        .envs(env.iter().copied())
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture", "--test-threads=1"]).env(CHILD, test);
+    for &key in remove {
+        cmd.env_remove(key);
+    }
+    let output = cmd.envs(env.iter().copied()).output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
     assert!(stdout.contains("1 passed;"), "the child must run the isolated case:\n{stdout}");

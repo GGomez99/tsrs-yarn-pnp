@@ -34,7 +34,8 @@ pub use fileloader::{
 };
 pub use fileregions::{
     LeafMode, LeafSettings, bind_in_file_regions, enable as enable_file_regions, enable_lazy_dts,
-    lazy_dts_allowed, leaf_settings_from_env, stats_report as leaf_stats_report,
+    lazy_dts_allowed, lazy_dts_api_allowed, leaf_settings_from_env,
+    stats_report as leaf_stats_report,
 };
 pub use host::{
     CompilerHost, TraceFn, get_content_mapped_source_files_with, new_cached_fs_compiler_host,

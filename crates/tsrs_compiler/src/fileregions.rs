@@ -131,12 +131,21 @@ pub fn lazy_dts_allowed() -> bool {
     enabled && !tsrs_core::ptr::shared_check::enabled()
 }
 
+/// Keeps lazy declaration parsing opt-in for standalone `--api` sessions.
+///
+/// Standalone `--api` sessions remain eager by default (including when inheriting `TSRS_FAST=1`); only an explicit
+/// `TSRS_LAZY_DTS=1` opts them into lazy declaration-file member lists, unless the shared-object check is active.
+pub fn lazy_dts_api_allowed() -> bool {
+    std::env::var_os("TSRS_LAZY_DTS").is_some_and(|v| v == "1")
+        && !tsrs_core::ptr::shared_check::enabled()
+}
+
 /// Enables lazy declaration parsing for subsequent CLI and API programs.
 ///
 /// Parses and binds declaration-file member lists lazily in every program created from here on, process-wide
 /// (the CLI before `new_program` when no declaration file is type-checked; standalone `--api` sessions when
-/// allowed; `TSRS_LAZY_DTS=force` in the test runner, to check that forcing every list gives the same
-/// baselines). Forced lists allocate in the owning file's region when present.
+/// opted in with `TSRS_LAZY_DTS=1`; `TSRS_LAZY_DTS=force` in the test runner, to check that forcing every list
+/// gives the same baselines). Forced lists allocate in the owning file's region when present.
 pub fn enable_lazy_dts() {
     tsrs_parser::enable_lazy_dts();
     tsrs_binder::enable_lazy_dts();
