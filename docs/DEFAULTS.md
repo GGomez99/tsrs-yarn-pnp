@@ -132,6 +132,7 @@ rules are shared, so other watcher differences can also affect the language serv
 | setting | tsgo | tsrs |
 | --- | --- | --- |
 | API build orchestrator concurrency | Requested builder/checker settings | Forces `singleThreaded`, so building, parsing and checking run serially |
+| Declaration-file member parsing | Eager | Eager by default (including when inheriting `TSRS_FAST=1`); standalone `--api` opts into lazy member lists only when `TSRS_LAZY_DTS=1` is set explicitly |
 | Callback re-entry that waits for a resource held by its caller | Can deadlock | Rejected immediately in sync mode; after a 10 s grace period in async mode. A slow async callback can also cause an unrelated waiter to be rejected |
 | `-cwd=""` | Panics | Uses the current directory |
 | `-useCaseSensitiveFileNames` after a non-flag argument | Ignored; the OS default remains | The parser stops, but a separate argument scan notices the flag and can replace the OS default with `false` |
@@ -182,7 +183,7 @@ tsrs-only variables that change behavior:
 | `TSRS_CHECKER_ASSIGNMENT` | `go`; `locality` in fast mode | Explicit assignments override the preset and disable stealing; `go` uses tsgo's file split and checker history |
 | `TSRS_MAX_MEMORY` | off | Same as `--maxMemory` |
 | `TSRS_LAZY_MEMBERS` | off; on in fast mode | Same as `--lazyMembers` / `--noLazyMembers`; explicit CLI flags win |
-| `TSRS_LAZY_DTS` | off; on in eligible fast-mode compilations | `1` enables lazy declaration member parsing; `0` / `off` disables it even in fast mode. Requires skipped declaration checking; unavailable in watch, LSP and API modes |
+| `TSRS_LAZY_DTS` | off; on in eligible fast-mode CLI compilations | `1` enables lazy declaration member parsing (in eligible CLI modes when declaration checking is skipped, and opt-in for standalone `--api` sessions); `0` / `off` disables it even in fast mode. Standalone `--api` stays eager by default, including when inheriting `TSRS_FAST=1`; unavailable in watch and LSP modes |
 | `TSRS_LIB_PATH` | unset | Directory to load the default libs from |
 | `TSRS_LINT_HUGE_PAGES` | on | `0` keeps `tsrs --lint` / `tsrs-lint` region slabs and mimalloc heap on 4 KiB pages, as in the compiler, and skips the restart that sets `MIMALLOC_ALLOW_THP=1` (Linux) |
 | `TSRS_LINT_RUN_EXTERNAL_CODE` | off | Only `1` gives `tsrs --lint` / `tsrs-lint` `--runExternalCode`, so tsconfig `contentMappers` run under oxlint |

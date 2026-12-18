@@ -531,7 +531,7 @@ reader of the list's nodes or of the owner symbol's members parses and binds it 
 reference directives and what they reference) and of interfaces merged into the global scope are forced in parallel,
 so that the checkers do not wait for one another on them (`force_shared_lists`; `TSRS_LAZY_DTS_SHARED=0` skips the
 global libraries). Output is the same; `--extendedDiagnostics` `Symbols` counts only the lists that were bound.
-Off in watch, the language server, the API and the test harnesses, and under `TSRS_CHECK_SHARED=1`.
+Standalone `--api` stays eager by default (including under `TSRS_FAST=1`) and opts in only when `TSRS_LAZY_DTS=1` is set explicitly, routing forced members and bind diagnostics into their owning file `Region`. Off in watch, the language server, LSP-backed API sessions, test harnesses, and under `TSRS_CHECK_SHARED=1`.
 
 | variable | values | effect |
 | --- | --- | --- |

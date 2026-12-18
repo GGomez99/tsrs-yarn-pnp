@@ -93,7 +93,7 @@ leave it off. An explicit `--fast` value overrides the environment. The flag acc
 in response files; it is a CLI option, not a `tsconfig.json` compiler option.
 `--lsp` and `--api` have no `--fast` option, but they read `TSRS_FAST` too: a language-server or API process that
 inherits `TSRS_FAST=1` uses lazy members, canonical checker history and its additional caches. Declaration parsing
-stays eager there, and finished files are not freed.
+stays eager there by default (standalone `--api` opts in only with explicit `TSRS_LAZY_DTS=1`), and finished files are not freed.
 
 The linter (`tsrs --lint` and `tsrs-lint`) enables the fast preset unless `TSRS_FAST=0`; all other values keep it
 enabled. Individual feature environment overrides still apply.
@@ -128,7 +128,8 @@ Alongside the supported `tsc` flags, tsrs offers these controls:
   conditional-mapper, inference-mapper and tuple literal-index shortcuts); `--noLazyMembers` disables
   them even in fast mode. `TSRS_LAZY_MEMBERS=1` / `0` provides the environment equivalent; the explicit CLI flags win.
   Class, interface and tuple members use the reference's lazy member layouts with either setting.
-- `TSRS_LAZY_DTS=1` enables lazy declaration parsing in eligible modes; `TSRS_LAZY_DTS=0` disables it even in fast
+- `TSRS_LAZY_DTS=1` enables lazy declaration parsing in eligible CLI modes and opts standalone `--api` sessions into
+  it (leaving `--api` eager by default, including under `TSRS_FAST=1`); `TSRS_LAZY_DTS=0` disables it even in fast
   mode. This is separate from lazy checker members.
 
 `--fast`, `--checkers` and `--singleThreaded` work with `--build`. The other tsrs-only flags listed above are
