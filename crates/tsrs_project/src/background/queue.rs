@@ -102,10 +102,8 @@ impl Queue {
         let ctx = ctx.clone();
         let task: Task = Box::new(move || {
             let done = ScopeDone(pending);
-            // Drop `f` (and any snapshots/sessions it captured) before signaling completion so
-            // `Queue::close` / `Queue::wait` never observe live captures after returning.
+            // Check context again before executing
             if ctx.err().is_some() {
-                drop(f);
                 return;
             }
             f(&ctx);
