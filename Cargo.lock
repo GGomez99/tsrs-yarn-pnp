@@ -1506,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "tsrs_pnp"
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 dependencies = [
  "regex",
  "rustc-hash",

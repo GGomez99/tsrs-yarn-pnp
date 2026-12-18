@@ -61,14 +61,25 @@ pub(crate) struct SourceFileFromReferenceDiagnostic {
     args: Vec<String>,
 }
 
+struct BorrowedResolutionHost<'a>(&'a dyn CompilerHost);
+
+impl module::ResolutionHost for BorrowedResolutionHost<'_> {
+    fn fs(&self) -> &dyn tsrs_vfs::FS {
+        self.0.fs()
+    }
+
+    fn get_current_directory(&self) -> &str {
+        self.0.get_current_directory()
+    }
+
+    fn pnp_api(&self) -> Option<&tsrs_pnp::pnpapi::PnpApi> {
+        self.0.pnp_api()
+    }
+}
+
 pub(crate) struct FileLoader {
     pub(crate) opts: ProgramConfig,
     pub(crate) host: std::sync::Arc<dyn CompilerHost>,
-    // The program's own host as a resolution host. Automatic type directives read type-root
-    // directories through it (fileloader.go:308 passes `p.host.FS()`), because a project-reference
-    // mapper's declaration-faking file system answers no directories at all — it panics if a
-    // resolver asks (projectreferencedtsfakinghost.go:112).
-    program_host: std::sync::OnceLock<&'static dyn module::ResolutionHost>,
     resolver: Box<dyn Resolver>,
     default_library_path: String,
     pub(crate) compare_paths_options: ComparePathsOptions,
@@ -261,7 +272,6 @@ pub(crate) fn process_all_program_files(
     let mut loader = FileLoader {
         opts: opts.program_config(),
         host: Arc::clone(&host),
-        program_host: std::sync::OnceLock::new(),
         resolver,
         default_library_path: tspath::get_normalized_absolute_path(
             host.default_library_path(),
@@ -481,13 +491,6 @@ impl FileLoader {
         self.root_tasks.push(id);
     }
 
-    // The program's host as a resolution host, created once per loader.
-    fn program_resolution_host(&self) -> &'static dyn module::ResolutionHost {
-        *self
-            .program_host
-            .get_or_init(|| resolution_host_for(std::sync::Arc::clone(&self.host)))
-    }
-
     pub(crate) fn resolve_automatic_type_directives(
         &self,
         ctx: &Context,
@@ -502,9 +505,13 @@ impl FileLoader {
         let mut type_resolutions_in_file = ModeAwareCache::default();
         let mut type_resolutions_trace = Vec::new();
         let mut p_diagnostics = Vec::new();
+        // Automatic type directives read type-root directories through the program's own host
+        // rather than a project-reference mapper's declaration-faking host (which panics on
+        // directory listings), without leaking an Arc<dyn CompilerHost> via resolution_host_for.
+        let program_host = BorrowedResolutionHost(&*self.host);
         let automatic_type_directive_names = module::get_automatic_type_directive_names(
             &self.opts.config.compiler_options().unwrap(),
-            self.program_resolution_host(),
+            &program_host,
         );
         for name in automatic_type_directive_names {
             if ctx.is_canceled() {

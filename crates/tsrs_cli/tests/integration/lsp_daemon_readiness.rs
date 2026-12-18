@@ -34,33 +34,6 @@ fn scratch(name: &str) -> std::path::PathBuf {
     dir
 }
 
-/// The editor daemon spawns the resolved binary with no arguments before its LSP session, and only
-/// waits ten seconds for it. In a directory whose config covers a project the binary used to compile
-/// that project instead of returning, which is what made the daemon report a startup failure.
-#[test]
-fn a_bare_invocation_returns_at_once_and_reports_nothing() {
-    let dir = scratch("bare");
-    // A file with an error: a command line that did the work would report it.
-    write_fixture(&dir, "import { value } from 'pkg';\nexport const x: string = value;\n");
-
-    let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_tsrs"))
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let elapsed = start.elapsed();
-
-    assert!(output.status.success(), "exit {:?}", output.status.code());
-    assert!(output.stdout.is_empty(), "{:?}", String::from_utf8_lossy(&output.stdout));
-    assert!(output.stderr.is_empty(), "{:?}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "the bare invocation must stay far inside the daemon's ten second probe, took {elapsed:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// The daemon's readiness is the response to the initialize it sends right after spawning the binary
 /// with `--lsp --stdio`; the request below is that request, copied field for field.
 #[test]

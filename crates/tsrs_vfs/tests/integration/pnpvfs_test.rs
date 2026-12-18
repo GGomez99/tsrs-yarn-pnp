@@ -381,3 +381,140 @@ fn zip_cache_evicts_least_recently_used_archive_when_over_budget() {
     assert_eq!(counts.get("/b.zip").copied(), Some(2), "LRU archive should have been evicted");
     assert_eq!(counts.get("/c.zip").copied(), Some(1));
 }
+
+#[test]
+fn concurrent_reads_and_lru_eviction_never_corrupt_or_truncate() {
+    use std::sync::{Arc, Barrier};
+
+    let mut entries = Vec::new();
+    let mut expected = Vec::new();
+    let mut single_zip_len = 0;
+    for idx in 0..8 {
+        let payload = format!("export const pkg{idx} = '{}';\n", "x".repeat(4096 + idx * 137));
+        let zip = archive(&[(&format!("pkg{idx}/index.d.ts"), payload.as_bytes())]);
+        single_zip_len = single_zip_len.max(zip.len());
+        entries.push((format!("/pkg{idx}.zip"), zip));
+        expected.push((format!("/pkg{idx}.zip/pkg{idx}/index.d.ts"), payload));
+    }
+
+    let base = vfstest::from_map(entries, true);
+    // Tiny budget (2 archives) forces constant eviction across 8 archives from 8 concurrent threads.
+    let fs = Arc::new(PnpVfs::with_max_cache_bytes(base, single_zip_len * 2));
+    let expected = Arc::new(expected);
+    let start = Arc::new(Barrier::new(8));
+
+    let handles: Vec<_> = (0..8)
+        .map(|tid| {
+            let fs = Arc::clone(&fs);
+            let expected = Arc::clone(&expected);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for round in 0..40 {
+                    let idx = (tid + round) % expected.len();
+                    let (ref path, ref body) = expected[idx];
+                    assert_eq!(fs.read_file(path).as_deref(), Some(body.as_str()));
+                    assert!(fs.file_exists(path));
+                }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn clear_cache_during_inflight_load_does_not_poison_cache() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    struct BlockingFs {
+        bytes: Mutex<Vec<u8>>,
+        block_first_read: AtomicBool,
+        entered_read: Arc<Barrier>,
+        release_read: Arc<Barrier>,
+    }
+
+    impl FS for BlockingFs {
+        fn use_case_sensitive_file_names(&self) -> bool {
+            true
+        }
+        fn file_exists(&self, path: &str) -> bool {
+            path == "/pkg.zip"
+        }
+        fn read_file(&self, _path: &str) -> Option<String> {
+            None
+        }
+        fn read_file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+            if path != "/pkg.zip" {
+                return None;
+            }
+            let data = self.bytes.lock().unwrap().clone();
+            if self.block_first_read.swap(false, Ordering::SeqCst) {
+                self.entered_read.wait();
+                self.release_read.wait();
+            }
+            Some(data)
+        }
+        fn write_file(&self, _path: &str, _data: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn append_file(&self, _path: &str, _data: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove(&self, _path: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn chtimes(
+            &self,
+            _path: &str,
+            _a: std::time::SystemTime,
+            _m: std::time::SystemTime,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn directory_exists(&self, _path: &str) -> bool {
+            false
+        }
+        fn get_accessible_entries(&self, _path: &str) -> tsrs_vfs::Entries {
+            tsrs_vfs::Entries::default()
+        }
+        fn stat(&self, path: &str) -> Option<tsrs_vfs::FileInfo> {
+            // Identical size and mtime across both revisions so only clear_cache invalidates it.
+            (path == "/pkg.zip").then(|| tsrs_vfs::FileInfo {
+                name: "pkg.zip".to_string(),
+                size: 128,
+                mode: FileMode::from_bits_retain(0o644),
+                mod_time: Some(std::time::SystemTime::UNIX_EPOCH),
+            })
+        }
+        fn realpath(&self, path: &str) -> String {
+            path.to_string()
+        }
+    }
+
+    let entered_read = Arc::new(Barrier::new(2));
+    let release_read = Arc::new(Barrier::new(2));
+    let backing = Arc::new(BlockingFs {
+        bytes: Mutex::new(archive(&[("pkg/index.d.ts", b"old")])),
+        block_first_read: AtomicBool::new(true),
+        entered_read: Arc::clone(&entered_read),
+        release_read: Arc::clone(&release_read),
+    });
+    let fs = Arc::new(PnpVfs::new(Arc::clone(&backing)));
+
+    let fs_bg = Arc::clone(&fs);
+    let reader = std::thread::spawn(move || fs_bg.read_file("/pkg.zip/pkg/index.d.ts"));
+
+    // Wait until the background reader has read the old bytes and is paused before cache insert.
+    entered_read.wait();
+    *backing.bytes.lock().unwrap() = archive(&[("pkg/index.d.ts", b"new")]);
+    fs.clear_cache();
+    release_read.wait();
+
+    assert_eq!(reader.join().unwrap().as_deref(), Some("old"));
+    // Subsequent read must observe "new", not the stale "old" archive that finished after clear_cache.
+    assert_eq!(fs.read_file("/pkg.zip/pkg/index.d.ts").as_deref(), Some("new"));
+}

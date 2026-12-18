@@ -410,11 +410,11 @@ impl AsyncApiClient {
         stdin.flush().unwrap();
     }
 
-    fn call(
+    fn call_raw(
         &mut self,
         method: &str,
         params: Option<&str>,
-        mut on_callback: impl FnMut(&str, &Value) -> String,
+        mut on_callback: impl FnMut(&str, &Value) -> Result<String, String>,
     ) -> Value {
         self.next_id += 1;
         let id = self.next_id;
@@ -430,16 +430,32 @@ impl AsyncApiClient {
             let msg = json::unmarshal(&frame).unwrap_or_else(|e| panic!("bad frame {frame}: {e}"));
             if let Value::String(cb_method) = get(&msg, "method") {
                 let cb_id = json::marshal(get(&msg, "id")).unwrap();
-                let cb_result = on_callback(cb_method, get(&msg, "params"));
-                let reply = format!(r#"{{"jsonrpc":"2.0","id":{cb_id},"result":{cb_result}}}"#);
+                let reply = match on_callback(cb_method, get(&msg, "params")) {
+                    Ok(cb_result) => {
+                        format!(r#"{{"jsonrpc":"2.0","id":{cb_id},"result":{cb_result}}}"#)
+                    }
+                    Err(cb_error) => {
+                        format!(r#"{{"jsonrpc":"2.0","id":{cb_id},"error":{cb_error}}}"#)
+                    }
+                };
                 self.write_frame(&reply);
                 continue;
             }
             if json::marshal(get(&msg, "id")).ok().as_deref() == Some(id.to_string().as_str()) {
-                assert_eq!(get(&msg, "error"), &Value::Null, "{method} error: {frame}");
-                return get(&msg, "result").clone();
+                return msg;
             }
         }
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        params: Option<&str>,
+        mut on_callback: impl FnMut(&str, &Value) -> String,
+    ) -> Value {
+        let msg = self.call_raw(method, params, |m, p| Ok(on_callback(m, p)));
+        assert_eq!(get(&msg, "error"), &Value::Null, "{method} error: {msg:?}");
+        get(&msg, "result").clone()
     }
 
     fn close(mut self) -> (ExitStatus, String) {
@@ -678,6 +694,45 @@ fn api_async_callbacks_read_file_with_yarn_pnp() {
     let (status, stderr) = file_exists_client.close();
     assert!(status.success(), "status={status} stderr={stderr}");
     assert!(stderr.is_empty(), "stderr={stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_async_read_file_callback_failure_surfaces_error() {
+    let dir = std::env::temp_dir().join(format!("tsrs-api-cb-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"noEmit":true},"include":["*.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("index.ts"), "export const answer: number = 42;\n").unwrap();
+
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let config_path = format!("{root}/tsconfig.json");
+    let open_params = format!(r#"{{"openProjects":["{config_path}"]}}"#);
+
+    // Client RPC error on readFile callback must surface an error rather than reading from disk.
+    let mut client = AsyncApiClient::start(&dir, &["--callbacks=readFile"]);
+    let _ = client.call("initialize", None, |m, _| panic!("unexpected callback {m}"));
+    let resp = client.call_raw("createSnapshot", Some(&open_params), |method, _| {
+        assert_eq!(method, "readFile");
+        Err(r#"{"code":-32000,"message":"simulated readFile failure"}"#.to_string())
+    });
+    assert_ne!(get(&resp, "error"), &Value::Null, "expected JSON-RPC error, got {resp:?}");
+    let _ = client.close();
+
+    // --callbacks=readFile:error must also surface an error without reading disk.
+    let mut err_client = AsyncApiClient::start(&dir, &["--callbacks=readFile:error"]);
+    let _ = err_client.call("initialize", None, |m, _| panic!("unexpected callback {m}"));
+    let resp = err_client.call_raw("createSnapshot", Some(&open_params), |m, _| {
+        panic!("unexpected callback {m}")
+    });
+    assert_ne!(get(&resp, "error"), &Value::Null, "expected JSON-RPC error, got {resp:?}");
+    let _ = err_client.close();
 
     let _ = std::fs::remove_dir_all(&dir);
 }

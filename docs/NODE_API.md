@@ -498,8 +498,12 @@ real files and symlinks. No Cargo feature is needed. Fixtures and their generato
 - Request filesystems are ported (`crates/tsrs_api/src/requestfs.rs`) and enter the project snapshot as Go's
   layered, rebasable file system: overlays are rebased under them and client `fileNotifications` are expanded
   to request-symlink aliases (Go `ExpandFileChanges`; requestfs_test). Callback filesystems (`--callbacks`, Go
-  `callbackfs.go`) are ported in `crates/tsrs_api_transport/src/callbackfs.rs`; like Go, invalid callback responses
-  panic and become request errors (a panic on a worker thread can poison shared caches; not yet hardened).
+  `callbackfs.go`) are ported in `crates/tsrs_api_transport/src/callbackfs.rs`, supporting `readFile` (both text
+  `read_file` and raw `read_file_bytes`), `fileExists`, `directoryExists`, `getAccessibleEntries`, `realpath`,
+  `stat`, `writeFile`, `removeFile`, plus `:error` and default modifiers (`realpath:identity`, `stat:fakeStat`,
+  `writeFile:noop`, `removeFile:noop`); like Go, unwired, failing, or invalid callback responses panic and become
+  request errors instead of silently reading from disk (a panic on a worker thread can poison shared caches; not yet
+  hardened).
 - API builds differ from `tsrs -b` in how they run, not in what they write: each `build` call uses a fresh
   CLI orchestrator (the state Go's `recheckAllProjects` leaves; reuse across builds comes from the
   `.tsbuildinfo` files on disk, as for any rebuild), runs one project at a time on the request thread, and

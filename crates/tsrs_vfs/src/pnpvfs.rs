@@ -17,12 +17,14 @@ const DEFAULT_MAX_ZIP_CACHE_BYTES: usize = 128 << 20;
 struct ZipCache {
     entries: FxHashMap<String, Arc<ZipArchiveData>>,
     total_bytes: usize,
+    generation: u64,
 }
 
 impl ZipCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn insert(&mut self, path: &str, archive: &Arc<ZipArchiveData>, max_bytes: usize) {
@@ -84,7 +86,7 @@ impl<F: FS> PnpVfs<F> {
 
     fn load_archive(&self, path: &str) -> Option<Arc<ZipArchiveData>> {
         let stamp = archive_stamp(&self.fs, path);
-        {
+        let generation = {
             let cache = self.zip_cache.read().unwrap();
             if let Some(archive) = cache.entries.get(path)
                 && archive.stamp == stamp
@@ -92,14 +94,30 @@ impl<F: FS> PnpVfs<F> {
                 archive.touch(&self.access_clock);
                 return Some(Arc::clone(archive));
             }
-        }
+            cache.generation
+        };
 
         // An archive whose size or modification time moved is read again, so a manifest that was
         // refreshed onto a new install never keeps answering from the readers of the old one.
         // Read and parse outside the cache lock so concurrent threads can load distinct archives.
         let archive = Arc::new(ZipArchiveData::new(self.fs.read_file_bytes(path)?, stamp)?);
         archive.touch(&self.access_clock);
-        self.zip_cache.write().unwrap().insert(path, &archive, self.max_cache_bytes);
+        let mut cache = self.zip_cache.write().unwrap();
+        // Do not publish an archive loaded before a concurrent `clear_cache()` into the cleared cache.
+        if cache.generation != generation {
+            return Some(archive);
+        }
+        if let Some(existing) = cache.entries.get(path) {
+            if existing.stamp == stamp {
+                existing.touch(&self.access_clock);
+                return Some(Arc::clone(existing));
+            }
+            // Another thread already inserted a different revision; avoid clobbering it with a stale load.
+            if archive_stamp(&self.fs, path) != stamp {
+                return Some(archive);
+            }
+        }
+        cache.insert(path, &archive, self.max_cache_bytes);
         Some(archive)
     }
 
