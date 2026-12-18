@@ -694,7 +694,7 @@ fn lazy_dts_api_eager_and_lazy_modes_match_diagnostics_and_source_file() {
         let bind_skip = diag_code_and_pos(&call(
             &s,
             "getBindDiagnostics",
-            &format!(r#"{{"snapshot":{snap},"project":{p_skip},"fileName":{}}}"#, quote(&dts_path)),
+            &format!(r#"{{"snapshot":{snap},"project":{p_skip},"files":[{}]}}"#, quote(&dts_path)),
         ));
         let sem_check = diag_code_and_pos(&call(
             &s,
@@ -704,18 +704,17 @@ fn lazy_dts_api_eager_and_lazy_modes_match_diagnostics_and_source_file() {
         let bind_check = diag_code_and_pos(&call(
             &s,
             "getBindDiagnostics",
-            &format!(
-                r#"{{"snapshot":{snap},"project":{p_check},"fileName":{}}}"#,
-                quote(&dts_path)
-            ),
+            &format!(r#"{{"snapshot":{snap},"project":{p_check},"files":[{}]}}"#, quote(&dts_path)),
         ));
         let sf = call(
             &s,
             "getSourceFile",
-            &format!(
-                r#"{{"snapshot":{snap},"project":{p_skip},"fileName":{},"encodingFormat":"json"}}"#,
-                quote(&dts_path)
-            ),
+            &format!(r#"{{"snapshot":{snap},"project":{p_skip},"file":{}}}"#, quote(&dts_path)),
+        );
+        assert!(
+            matches!(get(&sf, "data"), Value::String(encoded) if !encoded.is_empty()),
+            "expected non-empty encoded getSourceFile payload, got {}",
+            json::marshal(&sf).unwrap()
         );
         call(&s, "release", &format!(r#"{{"snapshot":{snap}}}"#));
 
