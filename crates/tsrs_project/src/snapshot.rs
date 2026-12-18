@@ -860,7 +860,8 @@ impl Snapshot {
             .api_request
             .as_ref()
             .and_then(|req| req.close_projects.as_ref())
-            .is_some_and(|closed| !closed.is_empty());
+            .is_some_and(|closed| !closed.is_empty())
+            && file_cache_over_budget(&fs, store.options.api_file_cache_budget);
         let should_clean_file_cache = change.clean_file_cache
             || closed_projects
             || !change.file_changes.opened.0.is_empty()
@@ -1248,4 +1249,18 @@ impl Snapshot {
     pub fn auto_import_registry(&self) -> Option<Arc<autoimport::Registry>> {
         self.auto_imports.clone()
     }
+}
+
+/// Whether the cached disk files' text passes `budget` bytes (`SessionOptions::api_file_cache_budget`). A CI type check
+/// closes a project on every update; sweeping each time made every project read its files from disk again.
+fn file_cache_over_budget(fs: &crate::snapshotfs::SnapshotFSBuilder, budget: usize) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    let mut bytes = 0usize;
+    fs.cache_files.range_values(|_, file| {
+        bytes = bytes.saturating_add(file.base.content.len());
+        bytes <= budget
+    });
+    bytes > budget
 }
