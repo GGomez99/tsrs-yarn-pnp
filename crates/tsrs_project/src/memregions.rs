@@ -27,7 +27,6 @@ pub struct ProgramOwner {
     region: Region,
     pub(crate) base: Region,
     files: Vec<Region>,
-    configs: Vec<Region>,
 }
 
 impl ProgramOwner {
@@ -54,10 +53,6 @@ impl ProgramOwner {
             .into_iter()
             .flatten()
             .collect();
-        let configs = Region::containing_all(program.all_resolved_project_reference_addrs().into_iter())
-            .into_iter()
-            .flatten()
-            .collect();
         log_region(|| {
             format!(
                 "program {:p}: created (region {} KiB, base {} KiB)",
@@ -66,7 +61,7 @@ impl ProgramOwner {
                 base.allocated_bytes() >> 10
             )
         });
-        ProgramOwner { program, checker_pool, region, base, files, configs }
+        ProgramOwner { program, checker_pool, region, base, files }
     }
 }
 
@@ -79,10 +74,9 @@ impl Drop for ProgramOwner {
     fn drop(&mut self) {
         log_region(|| {
             format!(
-                "program {:p}: freed ({} files, {} configs, region {} KiB)",
+                "program {:p}: freed ({} files, region {} KiB)",
                 self.program,
                 self.files.len(),
-                self.configs.len(),
                 self.region.allocated_bytes() >> 10
             )
         });

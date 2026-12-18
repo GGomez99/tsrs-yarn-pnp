@@ -199,7 +199,6 @@ pub struct Project {
 
     pub(crate) host: Option<Arc<CompilerHostImpl>>,
     pub command_line: Option<P<ParsedCommandLine>>,
-    command_line_region: Option<Region>,
     // Go: `commandLineWithTypingsFiles` + `commandLineWithTypingsFilesOnce`.
     command_line_with_typings_files: Arc<OnceLock<P<ParsedCommandLine>>>,
     pub program: Option<&'static Program>,
@@ -425,7 +424,6 @@ fn new_project(
         dirty_file_path: Path::default(),
         host: None,
         command_line: None,
-        command_line_region: None,
         command_line_with_typings_files: Arc::new(OnceLock::new()),
         program: None,
         program_update_kind: ProgramUpdateKind::None,
@@ -567,7 +565,6 @@ impl Project {
     //     command line (always nil for inferred projects, which have no project references).
     pub(crate) fn set_command_line(&mut self, command_line: Option<P<ParsedCommandLine>>) {
         self.command_line = command_line;
-        self.command_line_region = command_line.and_then(|cl| Region::containing(cl.addr()));
         self.command_line_with_typings_files = Arc::new(OnceLock::new());
         self.potential_project_references = None;
         self.dirty = true;
@@ -589,7 +586,6 @@ impl Project {
 
         let command_line = self.command_line.unwrap();
         Some(*self.command_line_with_typings_files.get_or_init(|| {
-            let _scope = tsrs_core::arena::enter_owner(command_line.addr());
             // Create an augmented command line that includes typing files
             let original_root_names = command_line.file_names();
             let mut new_root_names =
@@ -903,7 +899,6 @@ impl Cloneable for Project {
 
             host: self.host.clone(),
             command_line: self.command_line,
-            command_line_region: self.command_line_region.clone(),
             command_line_with_typings_files: {
                 // Go copies the memoized value and starts a fresh sync.Once.
                 let once = OnceLock::new();
