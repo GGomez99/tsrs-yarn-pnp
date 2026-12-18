@@ -363,9 +363,15 @@ fn api_close_projects_evicts_unused_cached_disk_files() {
     let session = setup(&[
         ("/shared/common.ts", "export const shared = 1;"),
         ("/pkg-a/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
-        ("/pkg-a/src/a.ts", "import { shared } from '../../shared/common'; export const a = shared;"),
+        (
+            "/pkg-a/src/a.ts",
+            "import { shared } from '../../shared/common'; export const a = shared;",
+        ),
         ("/pkg-b/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
-        ("/pkg-b/src/b.ts", "import { shared } from '../../shared/common'; export const b = shared;"),
+        (
+            "/pkg-b/src/b.ts",
+            "import { shared } from '../../shared/common'; export const b = shared;",
+        ),
     ]);
 
     let snap1 = session
@@ -386,9 +392,9 @@ fn api_close_projects_evicts_unused_cached_disk_files() {
             &Context::background(),
             &FileChangeSummary::default(),
             Some(Arc::new(APISnapshotRequest {
-                close_projects: Some(new_set_from_items([
-                    tsrs_core::tspath::Path::from("/pkg-a/tsconfig.json"),
-                ])),
+                close_projects: Some(new_set_from_items([tsrs_core::tspath::Path::from(
+                    "/pkg-a/tsconfig.json",
+                )])),
                 open_projects: Some(new_set_from_items(["/pkg-b/tsconfig.json".to_string()])),
                 ..Default::default()
             })),
@@ -403,5 +409,201 @@ fn api_close_projects_evicts_unused_cached_disk_files() {
 
     snap1.deref();
     snap2.deref();
+    session.close();
+}
+
+#[test]
+fn api_close_projects_evicts_closed_config_and_retains_shared_configs() {
+    let session = setup(&[
+        ("/base/tsconfig.base.json", r#"{ "compilerOptions": { "noLib": true, "strict": true } }"#),
+        (
+            "/ref/tsconfig.json",
+            r#"{ "extends": "../base/tsconfig.base.json", "compilerOptions": { "composite": true }, "files": ["index.ts"] }"#,
+        ),
+        ("/ref/index.ts", "export const refVal: number = 1;"),
+        (
+            "/pkg-a/tsconfig.json",
+            r#"{ "extends": "../base/tsconfig.base.json", "references": [{ "path": "../ref" }] }"#,
+        ),
+        ("/pkg-a/src/a.ts", "import { refVal } from '../../ref'; export const a: number = refVal;"),
+        (
+            "/pkg-b/tsconfig.json",
+            r#"{ "extends": "../base/tsconfig.base.json", "references": [{ "path": "../ref" }] }"#,
+        ),
+        ("/pkg-b/src/b.ts", "import { refVal } from '../../ref'; export const b: number = refVal;"),
+    ]);
+
+    let base_config = Path::from("/base/tsconfig.base.json");
+    let ref_config = Path::from("/ref/tsconfig.json");
+    let pkg_a_config = Path::from("/pkg-a/tsconfig.json");
+    let pkg_b_config = Path::from("/pkg-b/tsconfig.json");
+
+    let snap1 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                open_projects: Some(new_set_from_items([
+                    "/pkg-a/tsconfig.json".to_string(),
+                    "/pkg-b/tsconfig.json".to_string(),
+                ])),
+                ..Default::default()
+            })),
+        )
+        .expect("opening pkg-a and pkg-b should succeed");
+    assert!(snap1.config_file_registry.get_config(&pkg_a_config).is_some());
+    assert!(snap1.config_file_registry.get_config(&pkg_b_config).is_some());
+    assert!(snap1.config_file_registry.get_config(&ref_config).is_some());
+
+    let snap2 = session
+        .api_update(
+            &Context::background(),
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                close_projects: Some(new_set_from_items([pkg_a_config.clone()])),
+                ..Default::default()
+            })),
+        )
+        .expect("closing pkg-a should succeed");
+
+    assert!(
+        snap2.config_file_registry.get_config(&pkg_a_config).is_none(),
+        "closing pkg-a should evict pkg-a's config from the registry"
+    );
+    assert!(
+        !snap2.has_cached_disk_file("/pkg-a/src/a.ts"),
+        "closing pkg-a should evict files owned solely by pkg-a"
+    );
+    assert!(
+        snap2.config_file_registry.get_config(&pkg_b_config).is_some(),
+        "still-open pkg-b's config must remain in the registry"
+    );
+    assert!(
+        snap2.config_file_registry.get_config(&ref_config).is_some(),
+        "shared project-reference config must remain while pkg-b is open"
+    );
+    assert!(
+        snap2.has_cached_disk_file("/ref/index.ts"),
+        "shared project-reference source file must remain cached while pkg-b is open"
+    );
+    assert!(snap2.has_cached_disk_file("/pkg-b/src/b.ts"));
+
+    let mut pkg_a_tracked = false;
+    let mut base_retains_pkg_b = false;
+    snap2.config_file_registry.for_each_test_config_entry(|path, entry| {
+        if path == &pkg_a_config {
+            pkg_a_tracked = true;
+        }
+        if path == &base_config {
+            base_retains_pkg_b = entry.retaining_configs.contains(&pkg_b_config);
+        }
+    });
+    assert!(!pkg_a_tracked, "closed pkg-a config entry should be removed from registry");
+    assert!(
+        base_retains_pkg_b,
+        "shared extended base config must remain retained by still-open pkg-b"
+    );
+
+    let pkg_b_program = snap2
+        .project_collection
+        .configured_project(&pkg_b_config)
+        .expect("pkg-b project should stay open")
+        .program
+        .expect("pkg-b program should be built");
+    assert!(
+        pkg_b_program.get_semantic_diagnostics(&Context::background(), None).is_empty(),
+        "still-open pkg-b should have no diagnostics after closing pkg-a"
+    );
+
+    snap1.deref();
+    snap2.deref();
+    session.close();
+}
+
+#[test]
+fn api_close_projects_then_reopen_rewarms_cache_with_identical_results() {
+    let session = setup(&[
+        ("/base/tsconfig.base.json", r#"{ "compilerOptions": { "noLib": true, "strict": true } }"#),
+        ("/pkg-a/tsconfig.json", r#"{ "extends": "../base/tsconfig.base.json" }"#),
+        ("/pkg-a/src/a.ts", r#"export const bad: number = "not-a-number";"#),
+    ]);
+
+    let pkg_a_config = Path::from("/pkg-a/tsconfig.json");
+    let ctx = Context::background();
+
+    let collect_results =
+        |snap: &tsrs_project::snapshot::Snapshot| -> (Vec<String>, Vec<(i32, String)>) {
+            let program = snap
+                .project_collection
+                .configured_project(&pkg_a_config)
+                .expect("pkg-a should be open")
+                .program
+                .expect("pkg-a program should be built");
+            let files: Vec<String> =
+                program.source_files().iter().map(|f| f.file_name().to_string()).collect();
+            let diags: Vec<(i32, String)> = program
+                .get_semantic_diagnostics(&ctx, None)
+                .iter()
+                .map(|d| (d.code(), d.message_text().to_string()))
+                .collect();
+            (files, diags)
+        };
+
+    let snap1 = session
+        .api_update(
+            &ctx,
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                open_projects: Some(new_set_from_items(["/pkg-a/tsconfig.json".to_string()])),
+                ..Default::default()
+            })),
+        )
+        .expect("initial open should succeed");
+    assert!(snap1.has_cached_disk_file("/pkg-a/src/a.ts"));
+    assert!(snap1.config_file_registry.get_config(&pkg_a_config).is_some());
+    let (files_before, diags_before) = collect_results(&snap1);
+    assert!(
+        diags_before.iter().any(|(code, _)| *code == 2322),
+        "expected TS2322 diagnostic before close, got {diags_before:?}"
+    );
+
+    let snap2 = session
+        .api_update(
+            &ctx,
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                close_projects: Some(new_set_from_items([pkg_a_config.clone()])),
+                ..Default::default()
+            })),
+        )
+        .expect("closing pkg-a should succeed");
+    assert!(!snap2.has_cached_disk_file("/pkg-a/src/a.ts"));
+    assert!(snap2.config_file_registry.get_config(&pkg_a_config).is_none());
+    snap1.deref();
+
+    let snap3 = session
+        .api_update(
+            &ctx,
+            &FileChangeSummary::default(),
+            Some(Arc::new(APISnapshotRequest {
+                open_projects: Some(new_set_from_items(["/pkg-a/tsconfig.json".to_string()])),
+                ..Default::default()
+            })),
+        )
+        .expect("reopening pkg-a should succeed");
+    assert!(
+        snap3.has_cached_disk_file("/pkg-a/src/a.ts"),
+        "reopening pkg-a should re-warm the disk file cache"
+    );
+    assert!(
+        snap3.config_file_registry.get_config(&pkg_a_config).is_some(),
+        "reopening pkg-a should reload its config into the registry"
+    );
+    let (files_after, diags_after) = collect_results(&snap3);
+    assert_eq!(files_after, files_before);
+    assert_eq!(diags_after, diags_before);
+
+    snap2.deref();
+    snap3.deref();
     session.close();
 }
