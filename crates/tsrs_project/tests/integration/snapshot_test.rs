@@ -11,7 +11,7 @@ use tsrs_vfs::{FS, bundled, vfstest};
 
 use tsrs_project::dirty::Shared;
 use tsrs_project::filechange::{FileChange, FileChangeKind, FileChangeSummary};
-use tsrs_project::parsecache::{new_parse_cache, parse_cache_key_for_file};
+use tsrs_project::parsecache::{new_parse_cache, new_parse_cache_key, parse_cache_key_for_file};
 use tsrs_project::project::{Project, new_synthetic_project_id};
 use tsrs_project::refcountcache::RefCountCacheOptions;
 use tsrs_project::session::{Session, SessionInit, SessionOptions, UpdateReason, new_session};
@@ -472,5 +472,129 @@ export * from './sub2';
         parse_cache.len(),
         0,
         "all parse-cache entries (including transitive sub-files of deduplicated packages) must be released when snapshots are disposed"
+    );
+}
+
+// Port of refcountcache_test.go:470 ("case-only duplicate imported from multiple files is refcounted once").
+#[test]
+fn case_only_duplicate_imported_from_multiple_files_is_released_once() {
+    let parse_cache = Arc::new(new_parse_cache(RefCountCacheOptions::default()));
+    let entry_v1 = "import { dep } from './sub/dep';\nimport './a';\nimport './b';\nexport const e = dep;\n";
+    let files: &[(&str, &str)] = &[
+        ("/app/tsconfig.json", r#"{ "compilerOptions": { "noLib": true }, "files": ["src/entry.ts"] }"#),
+        ("/app/src/entry.ts", entry_v1),
+        ("/app/src/a.ts", "import { dep } from './sub/DEP';\nexport const a = dep;\n"),
+        ("/app/src/b.ts", "import { dep } from './sub/DEP';\nexport const b = dep;\n"),
+        ("/app/src/sub/dep.ts", "export const dep = 1;\n"),
+        ("/app/src/c.ts", "export const c = 1;\n"),
+    ];
+    let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::new(vfstest::from_map(
+        files.iter().map(|(k, v)| (k.to_string(), vfstest::MapFile::from(v.to_string()))),
+        false,
+    ))));
+    let session = new_session(&SessionInit {
+        background_ctx: Context::background(),
+        options: Arc::new(SessionOptions {
+            current_directory: "/".to_string(),
+            default_library_path: bundled::lib_path(),
+            typings_location: "/home/src/Library/Caches/typescript".to_string(),
+            position_encoding: lsproto::PositionEncodingKind::UTF8,
+            watch_enabled: false,
+            logging_enabled: false,
+            ..Default::default()
+        }),
+        fs,
+        client: None,
+        logger: None,
+        npm_executor: None,
+        spawner: None,
+        content_mapper_logger: None,
+        parse_cache: Some(Arc::clone(&parse_cache)),
+        content_mapped_parse_cache: None,
+    });
+
+    let ctx = Context::background();
+    let entry_uri = lsproto::DocumentUri("file:///app/src/entry.ts".to_string());
+    session.did_open_file(
+        &ctx,
+        entry_uri.clone(),
+        1,
+        entry_v1.to_string(),
+        lsproto::LanguageKind::TYPE_SCRIPT,
+    );
+
+    {
+        let ls = session.get_language_service(&ctx, &entry_uri).unwrap();
+        let program = ls.get_program();
+        let dup_keys: Vec<_> = program
+            .duplicate_source_files()
+            .iter()
+            .filter(|dup| dup.parse_options.file_name.ends_with("/sub/DEP.ts"))
+            .map(|dup| new_parse_cache_key(dup.parse_options.clone(), dup.hash, dup.script_kind))
+            .collect();
+        assert_eq!(dup_keys.len(), 1, "case-only duplicate should be recorded exactly once");
+        assert!(parse_cache.has(&dup_keys[0]), "duplicate entry should exist in the parse cache");
+    }
+
+    // Force a full program rebuild (adding an import changes the file's module structure).
+    // Disposing the old snapshot must release each duplicate once, keeping the shared cache entry alive.
+    session.did_change_file(
+        &ctx,
+        entry_uri.clone(),
+        2,
+        vec![lsproto::TextDocumentContentChangePartialOrWholeDocument {
+            whole_document: Some(lsproto::TextDocumentContentChangeWholeDocument {
+                text: "import { dep } from './sub/dep';\nimport './a';\nimport './b';\nimport './c';\nexport const e = dep;\n".to_string(),
+            }),
+            ..Default::default()
+        }],
+    );
+    {
+        let ls_after_rebuild = session.get_language_service(&ctx, &entry_uri).unwrap();
+        session.wait_for_background_tasks();
+        let rebuilt_program = ls_after_rebuild.get_program();
+        for &file in rebuilt_program.source_files() {
+            assert!(
+                parse_cache.has(&parse_cache_key_for_file(file)),
+                "live program references a deleted parse-cache entry: {}",
+                file.file_name()
+            );
+        }
+        for dup in rebuilt_program.duplicate_source_files() {
+            let key = new_parse_cache_key(dup.parse_options.clone(), dup.hash, dup.script_kind);
+            assert!(
+                parse_cache.has(&key),
+                "live program references a deleted duplicate parse-cache entry: {}",
+                dup.parse_options.file_name
+            );
+        }
+    }
+
+    // An incremental (cloned) update re-references the duplicate files; this must not panic.
+    session.did_change_file(
+        &ctx,
+        entry_uri.clone(),
+        3,
+        vec![lsproto::TextDocumentContentChangePartialOrWholeDocument {
+            whole_document: Some(lsproto::TextDocumentContentChangeWholeDocument {
+                text: "import { dep } from './sub/dep';\nimport './a';\nimport './b';\nimport './c';\nexport const e = dep + 0;\n".to_string(),
+            }),
+            ..Default::default()
+        }],
+    );
+    {
+        let ls_after_clone = session.get_language_service(&ctx, &entry_uri).unwrap();
+        session.wait_for_background_tasks();
+        assert_eq!(ls_after_clone.get_program().duplicate_source_files().len(), 1);
+    }
+
+    session.did_close_file(&ctx, entry_uri);
+    session.wait_for_background_tasks();
+    session.close();
+
+    assert_eq!(
+        parse_cache.len(),
+        0,
+        "all parse-cache entries (including case-only duplicates) must be released cleanly on close"
     );
 }
