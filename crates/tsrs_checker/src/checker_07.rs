@@ -456,7 +456,11 @@ impl Checker {
             }
             // Unlike in 'checkPrivateIdentifierExpression' we now have access to the RHS type
             // which provides us with the opportunity to emit more detailed errors
-            if self.symbol_node_links.get(left).resolved_symbol.get().is_none()
+            if self
+                .symbol_node_links
+                .try_get_if_id_assigned(left)
+                .and_then(|links| links.resolved_symbol.get())
+                .is_none()
                 && ast::get_containing_class(left).is_some()
             {
                 let is_unchecked_js = self.is_unchecked_js_suggestion(
@@ -1285,42 +1289,61 @@ impl Checker {
         reason = "The outer option records whether a result is available; the inner option records an absent value."
     )]
     fn is_const_context_ex(&mut self, node: P<Node>) -> (bool, Option<Option<P<Type>>>) {
-        let parent = node.parent().unwrap();
-        if ast::is_const_assertion(parent) || Self::is_inline_import_attributes(node) {
-            return (true, None);
-        }
+        let mut current = node;
+        let mut first = true;
         let mut node_contextual_type = None;
-        if self.is_valid_const_assertion_argument(node) {
-            let contextual_type = self.get_contextual_type(node, ContextFlags::None);
-            node_contextual_type = Some(contextual_type);
-            if self.is_const_type_variable(contextual_type, 0) {
+        loop {
+            let parent = current.parent().unwrap();
+            if ast::is_const_assertion(parent) || Self::is_inline_import_attributes(current) {
                 return (true, node_contextual_type);
             }
+            if self.is_valid_const_assertion_argument(current) {
+                let contextual_type = self.get_contextual_type(current, ContextFlags::None);
+                if first {
+                    node_contextual_type = Some(contextual_type);
+                }
+                if self.is_const_type_variable(contextual_type, 0) {
+                    return (true, node_contextual_type);
+                }
+            }
+            first = false;
+            current = match parent.kind() {
+                Kind::ParenthesizedExpression
+                | Kind::ArrayLiteralExpression
+                | Kind::SpreadElement => parent,
+                Kind::PropertyAssignment
+                | Kind::ShorthandPropertyAssignment
+                | Kind::TemplateSpan => parent.parent().unwrap(),
+                _ => return (false, node_contextual_type),
+            };
         }
-        let result = (ast::is_parenthesized_expression(parent)
-            || ast::is_array_literal_expression(parent)
-            || ast::is_spread_element(parent))
-            && self.is_const_context(parent)
-            || (ast::is_property_assignment(parent)
-                || ast::is_shorthand_property_assignment(parent)
-                || ast::is_template_span(parent))
-                && self.is_const_context(parent.parent().unwrap());
-        (result, node_contextual_type)
     }
 
     // checker.go:13842
     fn is_inline_import_attributes(node: P<Node>) -> bool {
-        if !ast::is_object_literal_expression(node)
-            || !ast::is_property_assignment(node.parent().unwrap())
-            || node.parent().unwrap().initializer() != Some(node)
-        {
+        if node.kind() != Kind::ObjectLiteralExpression {
             return false;
         }
         let property = node.parent().unwrap();
-        let property_name = property.name().unwrap();
-        if (!ast::is_identifier(property_name) && !ast::is_string_literal_like(property_name))
-            || property_name.text() != "with"
-        {
+        if property.kind() != Kind::PropertyAssignment {
+            return false;
+        }
+        let prop = property.as_property_assignment();
+        if prop.initializer() != node {
+            return false;
+        }
+        let property_name = prop.name();
+        let is_with = match property_name.kind() {
+            Kind::Identifier => {
+                let ident = property_name.as_identifier();
+                ident.text_len() == 4 && ident.text() == "with"
+            }
+            Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral => {
+                property_name.text() == "with"
+            }
+            _ => false,
+        };
+        if !is_with {
             return false;
         }
         let options = property.parent().unwrap();
@@ -1352,7 +1375,9 @@ impl Checker {
                 return true;
             }
             Kind::ParenthesizedExpression => {
-                return self.is_valid_const_assertion_argument(node.expression().unwrap());
+                return self.is_valid_const_assertion_argument(
+                    node.as_parenthesized_expression().expression(),
+                );
             }
             Kind::PrefixUnaryExpression => {
                 let op = node.as_prefix_unary_expression().operator;
@@ -1362,7 +1387,12 @@ impl Checker {
                     || op == Kind::PlusToken && arg.kind() == Kind::NumericLiteral;
             }
             Kind::PropertyAccessExpression | Kind::ElementAccessExpression => {
-                let expr = ast::skip_parentheses(node.expression().unwrap());
+                let raw_expr = if node.kind() == Kind::PropertyAccessExpression {
+                    node.as_property_access_expression().expression
+                } else {
+                    node.as_element_access_expression().expression
+                };
+                let expr = ast::skip_parentheses(raw_expr);
                 let mut symbol: Option<P<Symbol>> = None;
                 if ast::is_entity_name_expression(expr) {
                     symbol = self.resolve_entity_name(
@@ -1813,6 +1843,12 @@ impl Checker {
         check_mode: CheckMode,
     ) -> P<Type> {
         let t = self.check_expression_ex(node, check_mode);
+        if !tsrs_core::compat::go_compatible_history()
+            && !crate::checker_12::may_widen_in_mutable_location(t)
+            && self.mutable_location_has_no_contextual_type(node)
+        {
+            return t;
+        }
         let (is_const_context, node_contextual_type) = self.is_const_context_ex(node);
         if is_const_context {
             self.get_regular_type_of_literal_type(t)
@@ -1831,6 +1867,34 @@ impl Checker {
                 self.instantiate_contextual_type(contextual_type, node, ContextFlags::None);
             self.get_widened_literal_like_type_for_contextual_type(t, instantiated)
         }
+    }
+
+    /// True when `get_contextual_type(node, ContextFlags::None)` is already cached as `None`
+    /// via its enclosing object/array literal, so skipping `is_const_context_ex` and contextual
+    /// widening when `!may_widen_in_mutable_location(t)` cannot skip any contextual type
+    /// resolution side effects (such as reverse-mapped member resolution on circular literals).
+    #[inline]
+    fn mutable_location_has_no_contextual_type(&self, node: P<Node>) -> bool {
+        if self.find_contextual_node(node, true).is_some() {
+            return false;
+        }
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        let container = match parent.kind() {
+            Kind::PropertyAssignment | Kind::ShorthandPropertyAssignment => {
+                if parent.type_node().is_some() {
+                    return false;
+                }
+                parent.parent()
+            }
+            Kind::ArrayLiteralExpression => Some(parent),
+            _ => None,
+        };
+        container.is_some_and(|container| {
+            self.find_contextual_node(container, true)
+                .is_some_and(|index| self.contextual_infos[index].t.is_none())
+        })
     }
 
     // checker.go:14125
@@ -1853,12 +1917,11 @@ impl Checker {
         if links.resolved_symbol.get().is_none() {
             let mut symbol: Option<P<Symbol>> = None;
             if !ast::node_is_missing(node) {
-                let message = self.get_cannot_find_name_diagnostic_for_name(node);
-                symbol = self.resolve_name(
+                symbol = self.resolve_name_lazy(
                     Some(node),
                     node.text(),
                     SymbolFlags::Value | SymbolFlags::ExportValue,
-                    Some(message),
+                    Some(tsrs_binder::NameNotFoundMessage::ForName(node)),
                     !ast::is_write_only_access(node),
                     false, /*excludeGlobals*/
                 );
@@ -1869,8 +1932,10 @@ impl Checker {
     }
 
     // checker.go:14138
+    #[inline]
     pub(crate) fn get_resolved_symbol_or_nil(&mut self, node: P<Node>) -> Option<P<Symbol>> {
-        self.symbol_node_links.get(node).resolved_symbol.get()
+        let links = self.symbol_node_links.try_get_if_id_assigned(node)?;
+        links.resolved_symbol.get()
     }
 
     // checker.go:14142
@@ -1878,7 +1943,10 @@ impl Checker {
         &mut self,
         reference: P<Node>,
     ) -> Option<P<Symbol>> {
-        let resolved_symbol = self.symbol_node_links.get(reference).resolved_symbol.get();
+        let resolved_symbol = self
+            .symbol_node_links
+            .try_get_if_id_assigned(reference)
+            .and_then(|links| links.resolved_symbol.get());
         if let Some(resolved_symbol) = resolved_symbol
             && resolved_symbol != self.unknown_symbol
         {
@@ -2110,9 +2178,14 @@ impl Checker {
     }
 
     // checker.go:14269
+    #[inline]
+    #[expect(
+        clippy::unused_self,
+        clippy::needless_pass_by_ref_mut,
+        reason = "preserves Checker public method signature used by tsrs_ls and tsrs_lint"
+    )]
     pub fn is_deprecated_declaration(&mut self, declaration: P<Node>) -> bool {
-        let flags = self.get_combined_node_flags_cached(declaration);
-        ast::is_deprecated_declaration_with_cached_flags(declaration, flags)
+        ast::is_deprecated_declaration(declaration)
     }
 
     // checker.go:14273
@@ -2152,27 +2225,39 @@ impl Checker {
 
     // checker.go:14289
     pub fn is_deprecated_symbol(&mut self, symbol: P<Symbol>) -> bool {
-        let declarations = symbol.declarations();
-        if declarations.len() > 1
-            && let Some(parent_symbol) = self.get_parent_of_symbol(symbol)
-        {
-            if parent_symbol.flags().intersects(SymbolFlags::Interface) {
-                return declarations.iter().any(|&d| self.is_deprecated_declaration(d));
-            }
-            return declarations.iter().all(|&d| self.is_deprecated_declaration(d));
+        let (declarations, value_declaration) = symbol.declarations_and_value_declaration();
+        if declarations.len() > 1 {
+            return self.is_deprecated_symbol_multi(symbol, declarations, value_declaration);
         }
-        let value_declaration = symbol.value_declaration();
+        match (declarations, value_declaration) {
+            (&[decl], Some(value_decl)) if decl != value_decl => {
+                is_deprecated_declaration_pair(value_decl, decl)
+            }
+            (&[decl], _) | (&[], Some(decl)) => ast::is_deprecated_declaration(decl),
+            (&[], None) => false,
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn is_deprecated_symbol_multi(
+        &mut self,
+        symbol: P<Symbol>,
+        declarations: &[P<Node>],
+        value_declaration: Option<P<Node>>,
+    ) -> bool {
+        if let Some(parent_symbol) = self.get_parent_of_symbol(symbol) {
+            if parent_symbol.flags().intersects(SymbolFlags::Interface) {
+                return declarations.iter().any(|&d| ast::is_deprecated_declaration(d));
+            }
+            return declarations.iter().all(|&d| ast::is_deprecated_declaration(d));
+        }
         if let Some(vd) = value_declaration
-            && self.is_deprecated_declaration(vd)
+            && ast::is_deprecated_declaration(vd)
         {
             return true;
         }
-        match declarations {
-            [] => false,
-            // The sole declaration is the value declaration, just found not deprecated.
-            &[d] if value_declaration == Some(d) => false,
-            _ => declarations.iter().all(|&d| self.is_deprecated_declaration(d)),
-        }
+        declarations.iter().all(|&d| ast::is_deprecated_declaration(d))
     }
 
     // checker.go:14301
@@ -3412,8 +3497,10 @@ impl Checker {
             let export_symbol =
                 self.get_exports_of_symbol(symbol).and_then(|exports| exports.lookup(name_text));
             let resolved = export_symbol.map(|s| self.resolve_symbol_ex(s, dont_resolve_alias));
-            let export_star_declaration =
-                self.module_symbol_links.get(symbol).type_only_export_star_map.get(name_text);
+            let export_star_declaration = self
+                .module_symbol_links
+                .try_get(symbol)
+                .and_then(|links| links.type_only_export_star_map.get(name_text));
             self.mark_symbol_of_alias_declaration_if_type_only(
                 Some(specifier),
                 export_star_declaration,
@@ -3788,4 +3875,10 @@ impl Checker {
         self.mark_symbol_of_alias_declaration_if_type_only(Some(node), None);
         resolved
     }
+}
+
+#[cold]
+#[inline(never)]
+fn is_deprecated_declaration_pair(first: P<Node>, second: P<Node>) -> bool {
+    ast::is_deprecated_declaration(first) || ast::is_deprecated_declaration(second)
 }

@@ -2850,25 +2850,40 @@ impl Checker {
     pub(crate) fn is_evolving_array_operation_target(&mut self, node: P<Node>) -> bool {
         let root = Self::get_reference_root(node);
         let parent = root.parent().unwrap();
-        let is_length_push_or_unshift = ast::is_property_access_expression(parent)
-            && (parent.name().unwrap().text() == "length"
-                || ast::is_call_expression(parent.parent().unwrap())
-                    && ast::is_identifier(parent.name().unwrap())
-                    && ast::is_push_or_unshift_identifier(parent.name().unwrap()));
-        let is_element_assignment = ast::is_element_access_expression(parent)
-            && parent.expression() == Some(root)
-            && ast::is_binary_expression(parent.parent().unwrap())
-            && parent.parent().unwrap().as_binary_expression().operator_token.kind()
-                == Kind::EqualsToken
-            && parent.parent().unwrap().as_binary_expression().left == parent
-            && !ast::is_assignment_target(parent.parent().unwrap())
-            && {
-                let index_type = self.get_type_of_expression(
-                    parent.as_element_access_expression().argument_expression,
-                );
+        match parent.kind() {
+            Kind::PropertyAccessExpression => {
+                let name = parent.as_property_access_expression().name;
+                if name.kind() == Kind::Identifier {
+                    let ident = name.as_identifier();
+                    if ident.text_len() == 6 && ident.text() == "length" {
+                        return true;
+                    }
+                    return parent.parent().unwrap().kind() == Kind::CallExpression
+                        && ast::is_push_or_unshift_identifier(name);
+                }
+                false
+            }
+            Kind::ElementAccessExpression => {
+                let access = parent.as_element_access_expression();
+                if access.expression != root {
+                    return false;
+                }
+                let grandparent = parent.parent().unwrap();
+                if grandparent.kind() != Kind::BinaryExpression {
+                    return false;
+                }
+                let binary = grandparent.as_binary_expression();
+                if binary.operator_token.kind() != Kind::EqualsToken
+                    || binary.left != parent
+                    || ast::is_assignment_target(grandparent)
+                {
+                    return false;
+                }
+                let index_type = self.get_type_of_expression(access.argument_expression);
                 self.is_type_assignable_to_kind(index_type, TypeFlags::NumberLike)
-            };
-        is_length_push_or_unshift || is_element_assignment
+            }
+            _ => false,
+        }
     }
 
     // When adding evolving array element types we do not perform subtype reduction. Instead,
@@ -2940,29 +2955,130 @@ impl Checker {
     }
 
     // flow.go:1597
-    pub(crate) fn is_matching_reference(&mut self, source: P<Node>, target: P<Node>) -> bool {
-        match target.kind() {
-            Kind::ParenthesizedExpression | Kind::NonNullExpression => {
-                return self.is_matching_reference(source, target.expression().unwrap());
+    pub(crate) fn is_matching_reference(
+        &mut self,
+        mut source: P<Node>,
+        mut target: P<Node>,
+    ) -> bool {
+        loop {
+            match target.kind() {
+                Kind::ParenthesizedExpression => {
+                    target = target.as_parenthesized_expression().expression();
+                    continue;
+                }
+                Kind::NonNullExpression => {
+                    target = target.as_non_null_expression().expression();
+                    continue;
+                }
+                Kind::BinaryExpression => {
+                    return self.is_matching_reference_slow(source, target);
+                }
+                _ => {}
             }
-            Kind::BinaryExpression => {
-                return ast::is_assignment_expression(target, false)
-                    && self.is_matching_reference(source, target.as_binary_expression().left)
-                    || ast::is_binary_expression(target)
-                        && target.as_binary_expression().operator_token.kind() == Kind::CommaToken
-                        && self
-                            .is_matching_reference(source, target.as_binary_expression().right());
+            match source.kind() {
+                Kind::Identifier => match target.kind() {
+                    Kind::Identifier => {
+                        let source_ident = source.as_identifier();
+                        if source_ident.text_len() == 4 && ast::is_this_in_type_query(source) {
+                            return false;
+                        }
+                        let target_ident = target.as_identifier();
+                        if source_ident.text_len() != target_ident.text_len()
+                            || source_ident.text() != target_ident.text()
+                        {
+                            let source_sym = self.get_resolved_symbol(source);
+                            if source_sym != self.unknown_symbol {
+                                return false;
+                            }
+                            return self.get_resolved_symbol(target) == self.unknown_symbol;
+                        }
+                        return self.get_resolved_symbol(source)
+                            == self.get_resolved_symbol(target);
+                    }
+                    Kind::VariableDeclaration | Kind::BindingElement => {
+                        let name = if target.kind() == Kind::VariableDeclaration {
+                            Some(target.as_variable_declaration().name)
+                        } else {
+                            target.as_binding_element().name
+                        };
+                        if let Some(name) = name
+                            && ast::is_identifier(name)
+                        {
+                            let source_ident = source.as_identifier();
+                            let target_ident = name.as_identifier();
+                            if target_ident.text_len() != source_ident.text_len()
+                                || target_ident.text() != source_ident.text()
+                            {
+                                return false;
+                            }
+                        }
+                        return self.is_matching_declaration_reference(source, target);
+                    }
+                    Kind::ThisKeyword => {
+                        return source.as_identifier().text_len() == 4
+                            && ast::is_this_in_type_query(source);
+                    }
+                    _ => return false,
+                },
+                Kind::PropertyAccessExpression => {
+                    if target.kind() != Kind::PropertyAccessExpression {
+                        if target.kind() == Kind::ElementAccessExpression {
+                            return self.is_matching_reference_slow(source, target);
+                        }
+                        return false;
+                    }
+                    let source_pa = source.as_property_access_expression();
+                    let target_pa = target.as_property_access_expression();
+                    let source_name = source_pa.name;
+                    let target_name = target_pa.name;
+                    if ast::is_identifier(source_name) && ast::is_identifier(target_name) {
+                        let sn = source_name.as_identifier();
+                        let tn = target_name.as_identifier();
+                        if sn.text_len() != tn.text_len() || sn.text() != tn.text() {
+                            return false;
+                        }
+                    } else if source_name.text() != target_name.text() {
+                        return false;
+                    }
+                    source = source_pa.expression;
+                    target = target_pa.expression;
+                }
+                Kind::ThisKeyword => return target.kind() == Kind::ThisKeyword,
+                Kind::SuperKeyword => return target.kind() == Kind::SuperKeyword,
+                _ => return self.is_matching_reference_slow(source, target),
             }
-            _ => {}
+        }
+    }
+
+    #[inline(never)]
+    fn is_matching_declaration_reference(&mut self, source: P<Node>, target: P<Node>) -> bool {
+        if ast::is_this_in_type_query(source) {
+            return false;
+        }
+        let source_symbol = self.get_resolved_symbol(source);
+        let export_symbol =
+            self.get_export_symbol_of_value_symbol_if_exported(Some(source_symbol)).unwrap();
+        Some(export_symbol) == self.get_symbol_of_declaration(target)
+    }
+
+    #[inline(never)]
+    fn is_matching_reference_slow(&mut self, source: P<Node>, target: P<Node>) -> bool {
+        if target.kind() == Kind::BinaryExpression {
+            let bin = target.as_binary_expression();
+            return ast::is_assignment_expression(target, false)
+                && self.is_matching_reference(source, bin.left)
+                || bin.operator_token.kind() == Kind::CommaToken
+                    && self.is_matching_reference(source, bin.right());
         }
         match source.kind() {
             Kind::MetaProperty => {
                 return ast::is_meta_property(target)
                     && source.as_meta_property().keyword_token
                         == target.as_meta_property().keyword_token
-                    && source.name().unwrap().text() == target.name().unwrap().text();
+                    && source.as_meta_property().name.text()
+                        == target.as_meta_property().name.text();
             }
-            Kind::Identifier | Kind::PrivateIdentifier => {
+            Kind::PrivateIdentifier => {
                 if !matches!(
                     target.kind(),
                     Kind::Identifier
@@ -2972,64 +3088,46 @@ impl Checker {
                 ) {
                     return false;
                 }
-                if ast::is_this_in_type_query(source) {
-                    return target.kind() == Kind::ThisKeyword;
-                }
                 if ast::is_identifier(target) {
                     return self.get_resolved_symbol(source) == self.get_resolved_symbol(target);
                 }
                 if ast::is_variable_declaration(target) || ast::is_binding_element(target) {
-                    // A declaration's symbol is named by its identifier, so a reference with a
-                    // different name cannot resolve to it. Checking names first avoids loading
-                    // the symbols of every unrelated declaration seen while walking flow nodes.
                     if let Some(name) = target.name()
                         && ast::is_identifier(name)
                         && name.as_identifier().text() != source.text()
                     {
                         return false;
                     }
-                    let source_symbol = self.get_resolved_symbol(source);
-                    let export_symbol = self
-                        .get_export_symbol_of_value_symbol_if_exported(Some(source_symbol))
-                        .unwrap();
-                    return Some(export_symbol) == self.get_symbol_of_declaration(target);
+                    return self.is_matching_declaration_reference(source, target);
                 }
                 return false;
             }
-            Kind::ThisKeyword => {
-                return target.kind() == Kind::ThisKeyword;
+            Kind::NonNullExpression => {
+                return self
+                    .is_matching_reference(source.as_non_null_expression().expression(), target);
             }
-            Kind::SuperKeyword => {
-                return target.kind() == Kind::SuperKeyword;
+            Kind::ParenthesizedExpression => {
+                return self.is_matching_reference(
+                    source.as_parenthesized_expression().expression(),
+                    target,
+                );
             }
-            Kind::NonNullExpression | Kind::ParenthesizedExpression | Kind::SatisfiesExpression => {
-                return self.is_matching_reference(source.expression().unwrap(), target);
+            Kind::SatisfiesExpression => {
+                return self
+                    .is_matching_reference(source.as_satisfies_expression().expression(), target);
             }
             Kind::PropertyAccessExpression | Kind::ElementAccessExpression => {
                 if !ast::is_access_expression(target) {
                     return false;
                 }
-                // A property access's name is its name's text: no need to build it unless the target has one.
                 if source.kind() == Kind::PropertyAccessExpression {
-                    return match target.kind() {
-                        Kind::PropertyAccessExpression => {
-                            source.name().unwrap().text() == target.name().unwrap().text()
-                                && self.is_matching_reference(
-                                    source.expression().unwrap(),
-                                    target.expression().unwrap(),
-                                )
-                        }
-                        Kind::ElementAccessExpression => {
-                            let (target_property_name, ok) =
-                                self.try_get_element_access_expression_name(target);
-                            ok && target_property_name == source.name().unwrap().text()
-                                && self.is_matching_reference(
-                                    source.expression().unwrap(),
-                                    target.expression().unwrap(),
-                                )
-                        }
-                        _ => false,
-                    };
+                    let source_pa = source.as_property_access_expression();
+                    let target_ea = target.as_element_access_expression();
+                    let (target_property_name, ok) =
+                        self.try_get_element_access_expression_name(target);
+                    return ok
+                        && target_property_name == source_pa.name.text()
+                        && self.is_matching_reference(source_pa.expression, target_ea.expression);
                 }
                 let (source_property_name, ok) = self.get_accessed_property_name(source);
                 if ok {
@@ -3075,9 +3173,9 @@ impl Checker {
                 }
             }
             Kind::BinaryExpression => {
-                return ast::is_binary_expression(source)
-                    && source.as_binary_expression().operator_token.kind() == Kind::CommaToken
-                    && self.is_matching_reference(source.as_binary_expression().right(), target);
+                let bin = source.as_binary_expression();
+                return bin.operator_token.kind() == Kind::CommaToken
+                    && self.is_matching_reference(bin.right(), target);
             }
             _ => {}
         }
@@ -3133,10 +3231,19 @@ impl Checker {
                 }
                 return true;
             }
-            Kind::NonNullExpression | Kind::ParenthesizedExpression => {
+            Kind::NonNullExpression => {
                 return self.write_flow_cache_key(
                     b,
-                    node.expression().unwrap(),
+                    node.as_non_null_expression().expression(),
+                    declared_type,
+                    initial_type,
+                    flow_container,
+                );
+            }
+            Kind::ParenthesizedExpression => {
+                return self.write_flow_cache_key(
+                    b,
+                    node.as_parenthesized_expression().expression(),
                     declared_type,
                     initial_type,
                     flow_container,
@@ -3156,7 +3263,22 @@ impl Checker {
                 b.write_string(node.as_qualified_name().right.text());
                 return true;
             }
-            Kind::PropertyAccessExpression | Kind::ElementAccessExpression => {
+            Kind::PropertyAccessExpression => {
+                let pa = node.as_property_access_expression();
+                if !self.write_flow_cache_key(
+                    b,
+                    pa.expression,
+                    declared_type,
+                    initial_type,
+                    flow_container,
+                ) {
+                    return false;
+                }
+                b.write_byte(b'.');
+                b.write_string(pa.name.text());
+                return true;
+            }
+            Kind::ElementAccessExpression => {
                 let (prop_name, ok) = self.get_accessed_property_name(node);
                 if ok {
                     if !self.write_flow_cache_key(
@@ -3387,15 +3509,19 @@ impl Checker {
     }
 
     // flow.go:1841
+    #[inline]
     fn contains_matching_reference(&mut self, source: P<Node>, target: P<Node>) -> bool {
         let mut source = source;
-        while ast::is_access_expression(source) {
-            source = source.expression().unwrap();
+        loop {
+            source = match source.kind() {
+                Kind::PropertyAccessExpression => source.as_property_access_expression().expression,
+                Kind::ElementAccessExpression => source.as_element_access_expression().expression,
+                _ => return false,
+            };
             if self.is_matching_reference(source, target) {
                 return true;
             }
         }
-        false
     }
 
     // flow.go:1851
@@ -3859,7 +3985,10 @@ impl Checker {
         }
         if symbol.flags().intersects(SymbolFlags::Variable | SymbolFlags::Property) {
             if symbol.check_flags().intersects(CheckFlags::Mapped) {
-                let origin = self.mapped_symbol_links.get(symbol).synthetic_origin.get();
+                let origin = self
+                    .mapped_symbol_links
+                    .try_get(symbol)
+                    .and_then(|links| links.synthetic_origin.get());
                 if let Some(origin) = origin
                     && self.get_explicit_type_of_symbol(origin, diagnostic).is_some()
                 {
@@ -4000,11 +4129,12 @@ impl Checker {
         // Return the cached type if one is available. If the type of the variable was inferred
         // from its initializer, we'll already have cached the type. Otherwise we compute it now
         // without caching such that transient types are reflected.
-        if self.type_node_links.has(node) {
-            let t = self.type_node_links.get(node).resolved_type.get();
-            if let Some(t) = t {
-                return t;
-            }
+        if let Some(t) = self
+            .type_node_links
+            .try_get_if_id_assigned(node)
+            .and_then(|links| links.resolved_type.get())
+        {
+            return t;
         }
         self.get_type_of_expression(node)
     }
@@ -4610,15 +4740,18 @@ impl Checker {
     // flow.go:2655
     pub(crate) fn is_symbol_assigned_definitely(&mut self, symbol: P<Symbol>) -> bool {
         self.ensure_assignments_marked(symbol);
-        self.marked_assignment_symbol_links.get(symbol).has_definite_assignment.get()
+        self.marked_assignment_symbol_links
+            .try_get(symbol)
+            .is_some_and(|links| links.has_definite_assignment.get())
     }
 
     // Check if a parameter, catch variable, or mutable local variable is assigned anywhere
     // flow.go:2661
     pub(crate) fn is_symbol_assigned(&mut self, symbol: P<Symbol>) -> bool {
         self.ensure_assignments_marked(symbol);
-        self.marked_assignment_symbol_links.get(symbol).last_assignment_pos.get()
-            != LastAssignmentPosition::None
+        self.marked_assignment_symbol_links
+            .try_get(symbol)
+            .is_some_and(|links| links.last_assignment_pos.get() != LastAssignmentPosition::None)
     }
 
     // Return true if there are no assignments to the given symbol or if the given location
@@ -4630,8 +4763,10 @@ impl Checker {
         location: Option<P<Node>>,
     ) -> bool {
         self.ensure_assignments_marked(symbol);
-        let last_assignment_pos =
-            self.marked_assignment_symbol_links.get(symbol).last_assignment_pos.get();
+        let last_assignment_pos = self
+            .marked_assignment_symbol_links
+            .try_get(symbol)
+            .map_or(LastAssignmentPosition::None, |links| links.last_assignment_pos.get());
         match last_assignment_pos {
             LastAssignmentPosition::None => true,
             LastAssignmentPosition::Position(pos) => {

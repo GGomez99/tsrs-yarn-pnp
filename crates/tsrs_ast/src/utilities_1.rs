@@ -1461,48 +1461,79 @@ pub fn get_root_declaration(mut node: P<Node>) -> P<Node> {
     node
 }
 
-pub fn get_combined_modifier_flags(node: P<Node>) -> ModifierFlags {
-    let node = get_root_declaration(node);
+pub fn get_combined_modifier_flags(mut node: P<Node>) -> ModifierFlags {
+    let mut kind = node.kind();
+    if kind == Kind::BindingElement {
+        node = get_root_declaration(node);
+        kind = node.kind();
+    }
     let mut flags = node.modifier_flags();
-    let mut node = Some(node);
-    if let Some(n) = node
-        && n.kind() == Kind::VariableDeclaration
-    {
-        node = n.parent();
-    }
-    if let Some(n) = node
-        && n.kind() == Kind::VariableDeclarationList
-    {
-        flags |= n.modifier_flags();
-        node = n.parent();
-    }
-    if let Some(n) = node
-        && n.kind() == Kind::VariableStatement
-    {
-        flags |= n.modifier_flags();
+    match kind {
+        Kind::VariableDeclaration => {
+            if let Some(parent) = node.parent() {
+                match parent.kind() {
+                    Kind::VariableDeclarationList => {
+                        flags |= parent.modifier_flags();
+                        if let Some(gp) = parent.parent()
+                            && gp.kind() == Kind::VariableStatement
+                        {
+                            flags |= gp.modifier_flags();
+                        }
+                    }
+                    Kind::VariableStatement => {
+                        flags |= parent.modifier_flags();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Kind::VariableDeclarationList => {
+            if let Some(parent) = node.parent()
+                && parent.kind() == Kind::VariableStatement
+            {
+                flags |= parent.modifier_flags();
+            }
+        }
+        _ => {}
     }
     flags
 }
 
-pub fn get_combined_node_flags(node: P<Node>) -> NodeFlags {
-    let node = get_root_declaration(node);
+#[inline]
+pub fn get_combined_node_flags(mut node: P<Node>) -> NodeFlags {
+    let mut kind = node.kind();
+    if kind == Kind::BindingElement {
+        node = get_root_declaration(node);
+        kind = node.kind();
+    }
     let mut flags = node.flags();
-    let mut node = Some(node);
-    if let Some(n) = node
-        && n.kind() == Kind::VariableDeclaration
-    {
-        node = n.parent();
-    }
-    if let Some(n) = node
-        && n.kind() == Kind::VariableDeclarationList
-    {
-        flags |= n.flags();
-        node = n.parent();
-    }
-    if let Some(n) = node
-        && n.kind() == Kind::VariableStatement
-    {
-        flags |= n.flags();
+    match kind {
+        Kind::VariableDeclaration => {
+            if let Some(parent) = node.parent() {
+                match parent.kind() {
+                    Kind::VariableDeclarationList => {
+                        flags |= parent.flags();
+                        if let Some(gp) = parent.parent()
+                            && gp.kind() == Kind::VariableStatement
+                        {
+                            flags |= gp.flags();
+                        }
+                    }
+                    Kind::VariableStatement => {
+                        flags |= parent.flags();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Kind::VariableDeclarationList => {
+            if let Some(parent) = node.parent()
+                && parent.kind() == Kind::VariableStatement
+            {
+                flags |= parent.flags();
+            }
+        }
+        _ => {}
     }
     flags
 }
@@ -1524,6 +1555,7 @@ pub fn get_jsdoc_deprecated_tag(node: P<Node>) -> Option<P<Node>> {
 
 // IsDeprecatedDeclarationWithCachedFlags is the core logic for IsDeprecatedDeclaration,
 // parameterized on pre-computed combined flags so the checker can supply cached flags.
+#[inline]
 pub fn is_deprecated_declaration_with_cached_flags(
     declaration: P<Node>,
     combined_flags: NodeFlags,
@@ -1531,6 +1563,12 @@ pub fn is_deprecated_declaration_with_cached_flags(
     if !combined_flags.intersects(NodeFlags::PossiblyContainsDeprecatedTag) {
         return false;
     }
+    is_deprecated_declaration_slow(declaration)
+}
+
+#[cold]
+#[inline(never)]
+fn is_deprecated_declaration_slow(declaration: P<Node>) -> bool {
     // Walk up to find the node that directly has the flag, since JSDoc is
     // attached to that node (e.g. VariableStatement, not VariableDeclaration).
     let mut n = Some(declaration);
@@ -1664,9 +1702,19 @@ pub fn is_module_identifier(node: P<Node>) -> bool {
     is_identifier(node) && node.text() == "module"
 }
 
+#[inline]
 pub fn is_this_identifier(node: P<Node>) -> bool {
     // The length first: an identifier is rarely spelled `this` (the keyword is a `ThisKeyword` node).
-    is_identifier(node) && node.as_identifier().text_len() == 4 && node.text() == "this"
+    if node.data_tag() != NodeDataTag::Identifier {
+        return false;
+    }
+    let ident = node.payload::<Identifier>();
+    ident.text_len() == 4 && is_this_identifier_text(ident)
+}
+
+#[inline(never)]
+fn is_this_identifier_text(ident: &Identifier) -> bool {
+    ident.text() == "this"
 }
 
 pub fn is_this_parameter(node: P<Node>) -> bool {
