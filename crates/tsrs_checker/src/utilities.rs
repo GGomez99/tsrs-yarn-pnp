@@ -66,6 +66,7 @@ pub(crate) fn is_static_private_identifier_property(s: P<Symbol>) -> bool {
 }
 
 // utilities.go:89
+#[inline]
 pub(crate) fn get_assignment_target_kind(node: P<Node>) -> AssignmentKind {
     let Some(target) = ast::get_assignment_target(node) else {
         return AssignmentKind::None;
@@ -1194,16 +1195,26 @@ pub(crate) fn get_declaration_modifier_flags_from_symbol_ex(
     }
     if let Some(value_declaration) = s.value_declaration() {
         let mut declaration: Option<P<Node>> = None;
-        if is_write {
-            declaration =
-                s.declarations().iter().copied().find(|&d| ast::is_set_accessor_declaration(d));
+        let sym_flags = s.flags();
+        if is_write && sym_flags.intersects(SymbolFlags::SetAccessor) {
+            declaration = if value_declaration.kind() == Kind::SetAccessor {
+                Some(value_declaration)
+            } else {
+                s.declarations().iter().copied().find(|&d| ast::is_set_accessor_declaration(d))
+            };
         }
-        if declaration.is_none() && s.flags().intersects(SymbolFlags::GetAccessor) {
-            declaration =
-                s.declarations().iter().copied().find(|&d| ast::is_get_accessor_declaration(d));
+        if declaration.is_none() && sym_flags.intersects(SymbolFlags::GetAccessor) {
+            declaration = if value_declaration.kind() == Kind::GetAccessor {
+                Some(value_declaration)
+            } else {
+                s.declarations().iter().copied().find(|&d| ast::is_get_accessor_declaration(d))
+            };
         }
         let declaration = declaration.unwrap_or(value_declaration);
         let flags = ast::get_combined_modifier_flags(declaration);
+        if !flags.intersects(ModifierFlags::AccessibilityModifier) {
+            return flags;
+        }
         if let Some(parent) = s.parent()
             && parent.flags().intersects(SymbolFlags::Class)
         {
