@@ -241,34 +241,3 @@ fn sync_map_release_drops_base_and_changes() {
     assert!(m.load_clean(&key("kept")).is_none());
     assert!(m.finalize().0.is_empty());
 }
-
-// tsrs-only: `range_values` visits the same live values as `range`.
-#[test]
-fn sync_map_range_values_matches_range() {
-    let sync_map = new_sync_map(base_of(&[("a", "1"), ("b", "2"), ("c", "3")]));
-    sync_map.load(&key("b")).unwrap().change(|v| v.data = "changed".to_string());
-    sync_map.load(&key("c")).unwrap().delete();
-    sync_map.load_or_store(key("d"), Shared::new(TestValue { data: "4".to_string() }));
-
-    let mut values = Vec::new();
-    sync_map.range_values(|k, v| {
-        values.push((k.clone(), v.data.clone()));
-        true
-    });
-    values.sort();
-    let mut expected = Vec::new();
-    sync_map.range(|entry| {
-        expected.push((entry.key(), entry.value().unwrap().data.clone()));
-        true
-    });
-    expected.sort();
-    assert_eq!(values, expected);
-    assert_eq!(values, [(key("a"), key("1")), (key("b"), key("changed")), (key("d"), key("4"))]);
-
-    let mut visits = 0;
-    sync_map.range_values(|_, _| {
-        visits += 1;
-        false
-    });
-    assert_eq!(visits, 1);
-}

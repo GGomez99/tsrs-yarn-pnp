@@ -499,26 +499,6 @@ impl<K: Hash + Eq + Clone + Send + Sync, T: Cloneable + Clone> SyncMap<K, T> {
         }
     }
 
-    /// tsrs-only: `range` over the live values, without allocating an entry for each base value; stops as soon as
-    /// `f` returns `false`.
-    pub fn range_values(&self, mut f: impl FnMut(&K, &Shared<T>) -> bool) {
-        let mut stopped = false;
-        self.inner.dirty.range(|key, entry| {
-            let deleted = entry.mu.lock().unwrap().e.delete;
-            stopped = !deleted && entry.value().is_some_and(|value| !f(key, &value));
-            !stopped
-        });
-        if stopped {
-            return;
-        }
-        #[expect(clippy::iter_over_hash_type, reason = "unspecified order, as in `range`")]
-        for (key, value) in self.base_map().iter() {
-            if self.inner.dirty.load(key).is_none() && !f(key, value) {
-                break;
-            }
-        }
-    }
-
     // syncmap.go:319
     fn finalize_with_hooks(
         &self,

@@ -462,12 +462,6 @@ impl Snapshot {
         self.fs.get_file(file_name)
     }
 
-    /// Reports whether `file_name` currently has an entry in the snapshot's cached disk file map.
-    pub fn has_cached_disk_file(&self, file_name: &str) -> bool {
-        let path = (self.host.to_path)(file_name);
-        self.fs.cache_files.contains_key(&path)
-    }
-
     // snapshot.go:236
     pub fn user_preferences(&self) -> &UserPreferences {
         &self.user_preferences
@@ -855,27 +849,16 @@ impl Snapshot {
         );
 
         // Clean cached files not touched by any open project on file open, close, delete,
-        // API project close, or when explicitly requested (e.g. by an idle timer).
-        let closed_projects = change
-            .api_request
-            .as_ref()
-            .and_then(|req| req.close_projects.as_ref())
-            .is_some_and(|closed| !closed.is_empty())
-            && file_cache_over_budget(&fs, store.options.api_file_cache_budget);
+        // or when explicitly requested (e.g. by an idle timer).
         let should_clean_file_cache = change.clean_file_cache
-            || closed_projects
             || !change.file_changes.opened.0.is_empty()
             || !change.file_changes.reopened.0.is_empty()
             || !change.file_changes.closed.is_empty()
             || !change.file_changes.deleted.is_empty();
         if should_clean_file_cache {
-            // The set of seen files can change only if a program was constructed (not cloned)
-            // or a project was closed during this snapshot.
+            // The set of seen files can change only if a program was constructed (not cloned) during this snapshot.
             // When cleanFileCache is explicitly set, always attempt cleaning.
-            if !projects_with_new_program_structure.is_empty()
-                || closed_projects
-                || change.clean_file_cache
-            {
+            if !projects_with_new_program_structure.is_empty() || change.clean_file_cache {
                 let clean_files_start = Instant::now();
                 let mut removed_files = 0;
                 // Each host's seen files, read once for the whole sweep instead of once per cached file and project
@@ -1249,18 +1232,4 @@ impl Snapshot {
     pub fn auto_import_registry(&self) -> Option<Arc<autoimport::Registry>> {
         self.auto_imports.clone()
     }
-}
-
-/// Whether the cached disk files' text passes `budget` bytes (`SessionOptions::api_file_cache_budget`). A CI type check
-/// closes a project on every update; sweeping each time made every project read its files from disk again.
-fn file_cache_over_budget(fs: &crate::snapshotfs::SnapshotFSBuilder, budget: usize) -> bool {
-    if budget == 0 {
-        return true;
-    }
-    let mut bytes = 0usize;
-    fs.cache_files.range_values(|_, file| {
-        bytes = bytes.saturating_add(file.base.content.len());
-        bytes <= budget
-    });
-    bytes > budget
 }

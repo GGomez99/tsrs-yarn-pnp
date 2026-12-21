@@ -99,9 +99,6 @@ pub struct SessionOptions {
     pub initial_workspace_folders: Vec<tsrs_ls::WorkspaceFolder>,
     pub debounce_delay: Duration,
     pub checker_pool_options: CheckerPoolOptions,
-    /// An API project close sweeps the cached disk files only once their text passes this many bytes (0: on every
-    /// close).
-    pub api_file_cache_budget: usize,
 }
 
 // (ATA is not ported: an `NpmExecutor` never starts a typings installer.)

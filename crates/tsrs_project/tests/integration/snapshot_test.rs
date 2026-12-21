@@ -19,13 +19,6 @@ use tsrs_project::snapshot::{APISnapshotRequest, SnapshotChange};
 
 // snapshot_test.go:23
 fn setup(files: &[(&str, &str)]) -> Arc<Session> {
-    setup_with_file_cache_budget(files, 0)
-}
-
-fn setup_with_file_cache_budget(
-    files: &[(&str, &str)],
-    api_file_cache_budget: usize,
-) -> Arc<Session> {
     let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(Arc::new(vfstest::from_map(
         files.iter().map(|(k, v)| (k.to_string(), vfstest::MapFile::from(v.to_string()))),
         false, /*useCaseSensitiveFileNames*/
@@ -39,7 +32,6 @@ fn setup_with_file_cache_budget(
             position_encoding: lsproto::PositionEncodingKind::UTF8,
             watch_enabled: false,
             logging_enabled: false,
-            api_file_cache_budget,
             ..Default::default()
         }),
         fs,
@@ -369,63 +361,6 @@ fn idle_cleanup_retains_referenced_projects() {
 }
 
 #[test]
-fn api_close_projects_evicts_unused_cached_disk_files() {
-    let session = setup(&[
-        ("/shared/common.ts", "export const shared = 1;"),
-        ("/pkg-a/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
-        ("/pkg-a/src/a.ts", "import { shared } from '../../shared/common'; export const a = shared;"),
-        ("/pkg-b/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
-        ("/pkg-b/src/b.ts", "import { shared } from '../../shared/common'; export const b = shared;"),
-    ]);
-
-    let snap1 = session
-        .api_update(
-            &Context::background(),
-            &FileChangeSummary::default(),
-            Some(Arc::new(APISnapshotRequest {
-                open_projects: Some(new_set_from_items(["/pkg-a/tsconfig.json".to_string()])),
-                ..Default::default()
-            })),
-        )
-        .expect("opening pkg-a should succeed");
-    assert!(snap1.has_cached_disk_file("/pkg-a/src/a.ts"));
-    assert!(snap1.has_cached_disk_file("/shared/common.ts"));
-
-    let snap2 = session
-        .api_update(
-            &Context::background(),
-            &FileChangeSummary::default(),
-            Some(Arc::new(APISnapshotRequest {
-                close_projects: Some(new_set_from_items([
-                    tsrs_core::tspath::Path::from("/pkg-a/tsconfig.json"),
-                ])),
-                open_projects: Some(new_set_from_items(["/pkg-b/tsconfig.json".to_string()])),
-                ..Default::default()
-            })),
-        )
-        .expect("switching from pkg-a to pkg-b should succeed");
-    assert!(snap2.has_cached_disk_file("/pkg-b/src/b.ts"));
-    assert!(snap2.has_cached_disk_file("/shared/common.ts"));
-    assert!(
-        !snap2.has_cached_disk_file("/pkg-a/src/a.ts"),
-        "closing pkg-a should evict cached disk files only referenced by pkg-a"
-    );
-
-    assert!(
-        snap1.config_file_registry.get_config(&tsrs_core::tspath::Path::from("/pkg-a/tsconfig.json")).is_some(),
-        "pkg-a config should be registered while open"
-    );
-    assert!(
-        snap2.config_file_registry.get_config(&tsrs_core::tspath::Path::from("/pkg-a/tsconfig.json")).is_none(),
-        "closing pkg-a should clean up its entry from config_file_registry"
-    );
-
-    snap1.deref();
-    snap2.deref();
-    session.close();
-}
-
-#[test]
 fn deduplicated_package_subfiles_are_released_from_parse_cache() {
     let parse_cache = Arc::new(new_parse_cache(RefCountCacheOptions::default()));
     let files: &[(&str, &str)] = &[
@@ -540,46 +475,4 @@ export * from './sub2';
         0,
         "all parse-cache entries (including transitive sub-files of deduplicated packages) must be released when snapshots are disposed"
     );
-}
-
-// Whether closing pkg-a while opening pkg-b keeps pkg-a's cached disk file, with the given file cache budget.
-fn close_keeps_cached_disk_file(budget: usize) -> bool {
-    let session = setup_with_file_cache_budget(
-        &[
-            ("/pkg-a/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
-            ("/pkg-a/src/a.ts", "export const a = 1;"),
-            ("/pkg-b/tsconfig.json", r#"{ "compilerOptions": { "noLib": true } }"#),
-            ("/pkg-b/src/b.ts", "export const b = 1;"),
-        ],
-        budget,
-    );
-    let open = |open: &str, close: Option<&str>| {
-        session
-            .api_update(
-                &Context::background(),
-                &FileChangeSummary::default(),
-                Some(Arc::new(APISnapshotRequest {
-                    open_projects: Some(new_set_from_items([open.to_string()])),
-                    close_projects: close.map(|close| new_set_from_items([Path::from(close)])),
-                    ..Default::default()
-                })),
-            )
-            .expect("api update should succeed")
-    };
-    open("/pkg-a/tsconfig.json", None);
-    let snapshot = open("/pkg-b/tsconfig.json", Some("/pkg-a/tsconfig.json"));
-    assert!(snapshot.has_cached_disk_file("/pkg-b/src/b.ts"));
-    let kept = snapshot.has_cached_disk_file("/pkg-a/src/a.ts");
-    session.close();
-    kept
-}
-
-#[test]
-fn api_close_projects_keeps_cached_disk_files_under_budget() {
-    assert!(close_keeps_cached_disk_file(1 << 20));
-}
-
-#[test]
-fn api_close_projects_sweeps_cached_disk_files_over_budget() {
-    assert!(!close_keeps_cached_disk_file(1));
 }
