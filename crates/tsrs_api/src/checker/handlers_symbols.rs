@@ -197,6 +197,14 @@ pub fn get_symbol_of_node(
     s.opt_symbol_response(symbol)
 }
 
+pub fn get_symbol_flags(host: &dyn CheckerHost, params: &Params) -> CheckerResult<Value> {
+    let mut checker = setup(host, params)?;
+    let symbol = checker.resolve_symbol(&params.symbol_ref("symbol")?)?;
+    let flags =
+        checker.c().get_symbol_flags_exported(symbol, params.bool("excludeTypeOnlyMeanings")?);
+    Ok(Value::Number(flags.bits() as f64))
+}
+
 pub fn get_fully_qualified_name(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
     let mut s = setup(host, p)?;
     let symbol = s.resolve_symbol(&p.symbol_ref("symbol")?)?;
@@ -217,7 +225,10 @@ pub fn get_exports_of_module(host: &dyn CheckerHost, p: &Params) -> CheckerResul
 pub fn get_member_in_module_exports(host: &dyn CheckerHost, p: &Params) -> CheckerResult<Value> {
     let mut s = setup(host, p)?;
     let symbol = s.resolve_symbol(&p.symbol_ref("symbol")?)?;
-    let member = s.c().try_get_member_in_module_exports(p.string("name")?, symbol);
+    let member = s.c().try_get_member_in_module_exports(
+        &tsrs_core::stringutil::encode_js_string(p.string("name")?),
+        symbol,
+    );
     s.opt_symbol_response(member)
 }
 

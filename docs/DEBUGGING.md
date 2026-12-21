@@ -76,9 +76,10 @@ preset by default; `TSRS_FAST=0` disables it.
 the environment preset but leaves per-feature overrides in effect. See [performance options](USAGE.md#performance-options)
 for the full preset and its diagnostic, memory, counter and cache-reuse effects.
 
-The lazy-member master switch also enables `TSRS_LAZY_COND_MAPPER` and `TSRS_LAZY_INFERENCE_MAPPERS`
-by default. Each accepts `0` to disable it; all require the master switch
-([implementation](../crates/tsrs_core/src/lazymembers.rs)). The master switch alone controls the tuple literal-index
+Conditional type instantiation applies both mappers directly to the outer type parameters in every checker history.
+Set `TSRS_LAZY_COND_MAPPER=0` to allocate the temporary composite mapper for comparison.
+The [lazy-member master switch](../crates/tsrs_core/src/lazymembers.rs) enables lazy inference mappers
+unless `TSRS_LAZY_INFERENCE_MAPPERS=0`. The master switch alone controls the tuple literal-index
 shortcuts and the lazy conditional simplification branches. tsrs's earlier port of microsoft/TypeScript#64475 (lazy
 member tables of instantiated classes, interfaces and tuples) was retired for the reference's member layouts; its
 switches `TSRS_LAZY_TUPLES`, `TSRS_LAZY_UNMATCHED`, `TSRS_LAZY_EMPTY`, `TSRS_LAZY_HAS_PROP` and
@@ -292,6 +293,15 @@ heap live + heap retained (in pages, outside pages) | stacks | file` (`crates/ts
 notes/mem-linux-residency-32.md). `TSRS_MEM_SPLIT=purge` also has mimalloc purge its freed memory after `check end`
 (`mi_collect(true)`) and prints the split again. Under `tsc -b` with more than one builder, programs build at once, so
 it prints only at `exit`, without the mimalloc walk (which collects frees on pages other threads own).
+The thread arena line also gives the bytes on their free lists. A checker that runs in a region of its own (watch mode,
+`--maxMemory`, or `TSRS_CHECKER_REGIONS=1`) gets a line of its own: the region's capacity, used and resident bytes, its
+drop list (the values whose type needs drop, and the heap the list takes), its free lists, and the frees of such values
+it could not take back because their entry was too far back on the list.
+
+`TSRS_CHECKER_REGIONS=1` runs every checker of a one-shot run in a region of its own, as watch mode and the language
+server do, so that what regions cost can be measured against the thread arenas on the same run. The output does not
+change.
+
 `tools/perf/slackprobe.sh` runs it on the selected GitHub-hosted runner
 with interleaved timed reps when the disabled `.github/workflows/perf-probe.yml.bak` is restored to `perf-probe.yml`
 (`ubuntu-24.04` by default).
@@ -459,7 +469,7 @@ walk to reach an entry computes it as `hasMatchingRecursionIdentity` would.
 
 ## Freeing checked leaf files: `TSRS_FREE_LEAVES`
 
-In fast mode, a CLI `--noEmit` check with a checker upper bound of at most 16 (`MAX_DEFAULT_CHECKERS`: above that
+In both modes, a CLI `--noEmit` check with a checker upper bound of at most 16 (`MAX_DEFAULT_CHECKERS`: above that
 it costs vscode 2.4-3.9% wall time, so it is off unless `TSRS_FREE_LEAVES=1`; notes/mem-leaf-regions-cost.md) parses each TypeScript
 root file whose path predicts a leaf (tests, specs, stories, mocks: `PREDICTED_LEAF_PATTERNS`) into a region of its
 own and frees the tree and binder output of each leaf
@@ -467,27 +477,48 @@ among them as soon as its diagnostics are collected (`crates/tsrs_compiler/src/f
 notes/mem-free-leaf-files.md). A leaf is a checked TypeScript module that no other file refers to and that exports
 only its own declarations; on vscode 2,289 of the 2,337 leaves are predicted (99.2% of the leaves' nodes). Other files
 are parsed into the thread arenas as before. The text, the `SourceFile` and the diagnostics are kept, so the report is
-the same. It is off with declaration emit (`declaration`, `composite`), `--explainFiles`, `--incremental`, `--build`,
-watch, Go-compatible history (the default or `--checkerAssignment go`), in the language server, the API and the
+the same. It is off with declaration emit (`declaration`, `composite`), `--explainFiles`, `--build`,
+watch, in the language server, the API and the
 test harnesses, under the debug modes that walk files or checker tables after the check (`TSRS_FILE_TIMES` and the work census),
 and in builds without compressed pointers (`plain-ptrs`, non-unix): there a freed region's memory stays mapped and the heap its values owned is reused, so a stale read would see a live object, and nothing would be
 saved. The upper bound is computed before loading files: one for `--singleThreaded`, the explicit `--checkers`
-value, or the machine-based fast count. A later reduction for a small program does not enable freeing.
+value, or the default count (4, or the machine-based fast count). A later reduction for a small program does not enable freeing.
 Asking a program for one freed leaf's diagnostics after the pass panics (the tree is gone); the CLI never does.
+
+With `--incremental`, only a check in Go's check history without `--fast`, content mapping, tracing or
+diagnostic statistics qualifies. A cold run checks every file. A warm run checks the files that have no stored
+diagnostics, and frees the leaves among those; a leaf that keeps its stored diagnostics is not checked and stays.
+The builder records references, versions and signatures, and finishes its walk over the affected files, before
+checking. Writing build info can still query syntactic and include diagnostics, so the checker keeps leaves with
+comment directives or diagnostics.
+A warm run that checks little pays for the file regions without freeing much: no-edit runs peak up to 1.4% higher
+(16 KiB pages) for up to 0.8% more instructions.
+
+`tsrs --lint` and `tsrs-lint` free leaves in every program of a request. The checker upper bound is the request's
+thread count (`RAYON_NUM_THREADS`, else the available cores). A leaf is freed after its rules have run, the last
+pass over it, and the checker running them reads it until then (`Checker::set_readable_leaf`). A request that
+reports type errors for a project with declaration output keeps every tree, because the declaration pass reads them
+all. A file the request lists under two names is kept. The linter frees each program when it is done, so a program
+with loader regions keeps its file regions with them instead of in the process-wide table, whose entries would
+outlive the files they are keyed by.
 
 | variable | values | effect |
 | --- | --- | --- |
 | `TSRS_FREE_LEAVES` | a comma list of: unset (free with a checker upper bound of at most 16), `1` (free at any count), `0`, `keep`, `stats`, `all` | `0`: no file regions (the layout before). `keep` (any count): file regions and the leaf marks, nothing freed (what the regions alone cost). `all` (any count): every TypeScript root file gets a region, not only the predicted ones (frees every leaf, but moves every tree out of the huge-page thread arenas: +6-9% wall time on vscode at 32 checkers on Linux against +2.5-5% predicted). `stats`: one line on stderr: the leaves freed and the ones the prediction missed (with their share of the leaves' nodes), the bytes their regions used, all file regions' bytes, and the arena address space the run used. Example: `TSRS_FREE_LEAVES=all,stats` |
 
-The variables above only apply when leaf freeing is eligible; `TSRS_FREE_LEAVES=1` does not bypass Go history or
-the other exclusions.
+The variables above only apply when leaf freeing is eligible; `TSRS_FREE_LEAVES=1` does not bypass the other
+exclusions.
 
 After a change that reads a file after the check pass (a new report, a new whole-program loop in the checker, such as
-`getAlternativeContainingModules`'s), run a corpus in fast mode with `TSRS_ARENA_POISON=1`: a freed region is then
+`getAlternativeContainingModules`'s), run a corpus in both modes with `TSRS_ARENA_POISON=1`: a freed region is then
 filled with `0xA5` and kept, so a read of a freed leaf crashes. The output must equal a `TSRS_FREE_LEAVES=0` run. `cargo test
 -p tsrs_cli --test integration free_leaf_files` covers the checker's loop over every module
-(testdata/regressions/leaf-alternative-containers) and a structurally identical instantiation after a freed leaf
-(leaf-structural-instantiation).
+(testdata/regressions/leaf-alternative-containers), the same loop inside an alias resolution
+(leaf-alias-resolution-scan) and a structurally identical instantiation after a freed leaf
+(leaf-structural-instantiation), in both modes. `cargo test -p tsrs_lint --test integration freeing_leaf_files`
+lints two tsconfig programs and a file outside both with poisoned arenas and compares the frames with a run that
+frees nothing. `shared_leaf_files` in the same binary lints two projects that both list a referenced project's built
+declaration file as a root: its source is shared by both programs and must outlive the first.
 
 ## Declaration-file member lists parsed on first use: `TSRS_LAZY_DTS`
 
@@ -609,13 +640,12 @@ overlay JSON that maps *both* the symlinked and the real path of the file to the
 ## How to fix
 
 - The Go source (`ts-ref/tsc/internal/…`) is the specification. Find the Go function behind the wrong behavior, read it
-  next to the Rust port (`// file.go:LINE` origin markers; `docs/sigs/checker.txt` maps names), and make the Rust do
-  what the Go does. Most bugs are small porting slips: a dropped branch, a swapped argument, `intersects` vs
+  next to the Rust port (`// file.go:LINE` origin markers; the Rust name is the Go name in snake_case), and make the
+  Rust do what the Go does. Most bugs are small porting slips: a dropped branch, a swapped argument, `intersects` vs
   `contains`, nil-vs-empty, an `unwrap()` where Go tolerates nil, evaluation order, a wrong flag constant.
 - Never special-case a test, never paper over a symptom, never "improve" on Go. If Go has a quirk, port the quirk.
 - Fix root causes in shared helpers rather than at one call site; then look for the same slip elsewhere
   (grep for the pattern) — sibling bugs are common because the same agent ported neighboring functions.
-- When a signature changes, run `node tools/sigs-from-rust.mjs` to refresh `docs/sigs/checker.txt`.
 - Keep a short log in `notes/fix-<agent-name>.md` (root causes found, patterns worth grepping for, things you could not
   resolve). It is committed with your work and read by the other agents.
 - Do not stop at the first fix. Work through your cluster until it is done or what remains is blocked on something

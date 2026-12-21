@@ -307,6 +307,7 @@ impl SlotChecker {
             return SlotChecker { checker: new_checker(program), region: None, diagnostics: None };
         }
         let region = tsrs_core::arena::Region::new_scratch(1 << 20);
+        tsrs_core::memsplit::register_region("checker", &region);
         let diagnostics = program
             .checker_diagnostic_regions
             .then(|| tsrs_core::arena::Region::new_scratch(64 << 10));
@@ -372,6 +373,9 @@ impl std::ops::DerefMut for SlotChecker {
 pub struct RetiredCheckers {
     count: usize,
     global_diagnostics: Vec<P<Diagnostic>>,
+    /// What each retired checker reported in later files than the one it was checking
+    /// (`take_cross_file_diagnostics`).
+    cross_file_diagnostics: Vec<P<Diagnostic>>,
     pub(crate) symbol_count: u64,
     pub(crate) type_count: u64,
     pub(crate) instantiation_count: u64,
@@ -443,6 +447,13 @@ fn max_memory() -> usize {
     })
 }
 
+// `TSRS_CHECKER_REGIONS=1` (docs/DEBUGGING.md): every checker of the pool runs in a region of its own, as in watch mode
+// and the language server, also in a one-shot run, to measure what regions cost against the thread arenas.
+fn checker_regions_forced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TSRS_CHECKER_REGIONS").is_some_and(|v| v == "1"))
+}
+
 // A checker whose region holds less than this is never retired (`TSRS_RETIRE_MIN=<size>` overrides it, for tests):
 // a fresh checker rebuilds ~200-300 MiB of library and shared-module types on the 38k-file codebase, so retiring
 // smaller ones costs that again for little memory.
@@ -490,6 +501,8 @@ pub struct PoolState {
     // Whether the checker in `owners` has done work on each program file: answered a query for it (get_checker_for_file)
     // or run it in a pass. Stealing leaves such a file to that checker (`pin_touched`).
     touched: Vec<std::sync::atomic::AtomicBool>,
+    // A checker that sees a file's diagnostics collected can resume publishing (sharedresults.rs).
+    collected: Vec<std::sync::atomic::AtomicBool>,
     // The static assignment `owners` started from, for a program that reuses this one (`inherited_associations`).
     pub associations: Vec<usize>,
     // Estimated work per program file (checked_file_weights), what stealing balances.
@@ -946,7 +959,10 @@ impl CheckerPoolImpl {
                 // With the shared graph (sharedgraph.rs) the pool's checkers are plain until the type-check pass makes
                 // them forks of the seed.
                 run_work_group(self.single_threaded, self.checker_count, |i| {
-                    let c = SlotChecker::new(program, recycle || program.checker_regions);
+                    let c = SlotChecker::new(
+                        program,
+                        recycle || program.checker_regions || checker_regions_forced(),
+                    );
                     if shared && i == 0 {
                         crate::sharedgraph::note_fresh_checker(&c.checker);
                     }
@@ -997,6 +1013,9 @@ impl CheckerPoolImpl {
             let touched = std::iter::repeat_with(|| std::sync::atomic::AtomicBool::new(false))
                 .take(associations.len())
                 .collect();
+            let collected = std::iter::repeat_with(|| std::sync::atomic::AtomicBool::new(false))
+                .take(associations.len())
+                .collect();
             let associations_for_reuse = associations;
             let weights =
                 if self.checker_count > 1 { checked_file_weights(program) } else { Vec::new() };
@@ -1006,6 +1025,7 @@ impl CheckerPoolImpl {
                 file_indices,
                 owners,
                 touched,
+                collected,
                 associations: associations_for_reuse,
                 weights,
                 deep,
@@ -1047,6 +1067,36 @@ impl CheckerPoolImpl {
             global_diagnostics.into_iter().flat_map(|d| d.into_inner().unwrap()).collect();
         all.extend_from_slice(&state.retired.lock().unwrap().global_diagnostics);
         sort_and_deduplicate_diagnostics(&all)
+    }
+
+    /// Drain diagnostics from retired and live checkers after all workers have joined.
+    pub(crate) fn take_cross_file_diagnostics(&self) -> Vec<P<Diagnostic>> {
+        let Some(state) = self.state.get() else {
+            return Vec::new();
+        };
+        let mut all = std::mem::take(&mut state.retired.lock().unwrap().cross_file_diagnostics);
+        for slot in state.checkers {
+            all.extend(slot.0.lock().unwrap().take_cross_file_diagnostics());
+        }
+        all
+    }
+
+    pub(crate) fn note_collected(&self, file: P<SourceFile>) {
+        if let Some(state) = self.state.get()
+            && let Some(&i) = state.file_indices.get(&file)
+        {
+            // Release: no import after this point can change the file's collected diagnostics.
+            state.collected[i].store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// tsrs-only: `file`'s index in the program and whether a pass has collected its diagnostics, once the checkers
+    /// exist.
+    pub(crate) fn diagnostics_slot(&self, file: P<SourceFile>) -> Option<(usize, bool)> {
+        let state = self.state.get()?;
+        let i = *state.file_indices.get(&file)?;
+        // Acquire: see the store in `note_collected`.
+        Some((i, state.collected[i].load(std::sync::atomic::Ordering::Acquire)))
     }
 
     // checkerpool.go:476
@@ -1405,9 +1455,11 @@ impl CheckerPoolImpl {
             // Making the replacement left the thread's overlay (sharedgraph.rs): the old checker reads its own again.
             crate::sharedgraph::enter_checker(&old.checker);
             let globals = old.checker.get_global_diagnostics();
+            let cross_file = old.checker.take_cross_file_diagnostics();
             let mut retired = state.retired.lock().unwrap();
             retired.count += 1;
             retired.global_diagnostics.extend(globals);
+            retired.cross_file_diagnostics.extend(cross_file);
             retired.symbol_count += u64::from(old.checker.symbol_count);
             retired.type_count += u64::from(old.checker.type_count);
             retired.instantiation_count += u64::from(old.checker.total_instantiation_count);

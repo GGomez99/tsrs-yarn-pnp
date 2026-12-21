@@ -145,22 +145,38 @@ impl Node {
     }
 
     fn lookup(&self, path: &str) -> (Option<&Node>, Fallback) {
-        let mut fallback = Fallback::Inherit;
-        let mut node = Some(self);
+        let walk = self.walk(path);
+        (walk.node, walk.fallback)
+    }
+
+    /// One walk from the root towards canonical `path`, for `lookup`, `lookup_path` and each step of
+    /// `resolve_path`.
+    fn walk(&self, path: &str) -> Walk<'_> {
+        let mut walk = Walk {
+            node: Some(self),
+            fallback: Fallback::Inherit,
+            file_ancestor: false,
+            symlink: None,
+        };
         for_each_ancestor(path, |a| {
-            let Some(n) = node else { return false };
+            let Some(n) = walk.node else { return false };
             if n.fallback != Fallback::Inherit {
-                fallback = n.fallback;
+                walk.fallback = n.fallback;
             }
-            node = n.children.get(a).map(|c| &**c);
+            walk.node = n.children.get(a).map(|c| &**c);
+            match walk.node.and_then(|n| n.entry.as_deref()) {
+                Some(Entry::File { .. }) if a.len() != path.len() => walk.file_ancestor = true,
+                Some(Entry::Symlink(s)) if walk.symlink.is_none() => walk.symlink = Some(s),
+                _ => {}
+            }
             true
         });
-        if let Some(n) = node
+        if let Some(n) = walk.node
             && n.fallback != Fallback::Inherit
         {
-            fallback = n.fallback;
+            walk.fallback = n.fallback;
         }
-        (node, fallback)
+        walk
     }
 
     fn walk_symlinks(&self, visit: &mut dyn FnMut(&Symlink)) {
@@ -206,38 +222,6 @@ impl Node {
         e.files.sort();
         e.directories.sort();
         Some(e)
-    }
-
-    fn first_symlink(&self, path: &str) -> Option<&Symlink> {
-        let mut node = Some(self);
-        let mut found = None;
-        for_each_ancestor(path, |a| {
-            let Some(n) = node else { return false };
-            node = n.children.get(a).map(|c| &**c);
-            if let Some(Entry::Symlink(s)) = node.and_then(|n| n.entry.as_deref()) {
-                found = Some(s);
-                return false;
-            }
-            true
-        });
-        found
-    }
-
-    fn contains_file_ancestor(&self, path: &str) -> bool {
-        let mut node = Some(self);
-        let mut found = false;
-        for_each_ancestor(path, |a| {
-            let Some(n) = node else { return false };
-            node = n.children.get(a).map(|c| &**c);
-            if a != path
-                && matches!(node.and_then(|n| n.entry.as_deref()), Some(Entry::File { .. }))
-            {
-                found = true;
-                return false;
-            }
-            true
-        });
-        found
     }
 }
 
@@ -547,8 +531,20 @@ struct Lookup {
     use_base: bool,
     followed_symlink: bool,
     /// No request entry, symlink or removal is at or under `path`: every name under it falls back to `base` as
-    /// it is (set only by `lookup_path_without_symlinks`).
+    /// it is (set only when no symlink is at or above `path`).
     untouched: bool,
+}
+
+/// What `Node::walk` found on the way to a path.
+struct Walk<'a> {
+    /// The node at the path, if the tree reaches it.
+    node: Option<&'a Node>,
+    /// The innermost fallback other than `Inherit` at or above the path.
+    fallback: Fallback,
+    /// A file entry at a strict ancestor of the path (Go `containsFileAncestor`).
+    file_ancestor: bool,
+    /// The symlink entry closest to the root at the path or an ancestor (Go `firstSymlink`).
+    symlink: Option<&'a Symlink>,
 }
 
 struct Resolved {
@@ -787,10 +783,11 @@ impl RequestFileSystem {
         let mut seen = FxHashSet::default();
         loop {
             let canonical = self.to_path(&r.path);
-            if self.paths.contains_file_ancestor(&canonical) {
+            let walk = self.paths.walk(&canonical);
+            if walk.file_ancestor {
                 return None;
             }
-            let Some(link) = self.paths.first_symlink(&canonical) else {
+            let Some(link) = walk.symlink else {
                 r.host = self.is_host_path(&r.path);
                 return Some(r);
             };
@@ -863,13 +860,17 @@ impl RequestFileSystem {
         (entry, fallback)
     }
 
+    // requestfilesystem.go:411
     fn lookup_path(&self, path: &str) -> Option<Lookup> {
-        if !self.paths.has_symlinks {
-            return self.lookup_path_without_symlinks(path);
-        }
         let abs = self.to_absolute_path(path);
-        let (entry, fb) = self.local(&abs);
-        if let Some(e) = entry {
+        // tsrs-only: one canonicalization and one walk serve the local lookup and, when no symlink is at or above
+        // the path, the resolution too; Go walks the tree for each step.
+        let canonical = tspath::to_path_cow(&abs, &self.current_directory, self.cs);
+        let walk = self.paths.walk(&canonical);
+        // As `local`.
+        if let Some(e) =
+            walk.node.and_then(|n| n.entry.clone()).filter(|e| !matches!(**e, Entry::Symlink(_)))
+        {
             return Some(Lookup {
                 path: abs,
                 info: e.info(),
@@ -879,8 +880,25 @@ impl RequestFileSystem {
                 untouched: false,
             });
         }
-        if fb == Fallback::Missing {
+        if walk.fallback == Fallback::Missing {
             return None;
+        }
+        if walk.symlink.is_none() {
+            // `resolve_path` would stop at a file ancestor, follow no symlink and resolve `path` to `abs`, where the
+            // local lookup again finds no entry and a fallback other than `Missing`.
+            if walk.file_ancestor {
+                return None;
+            }
+            // `is_host_path` finds nothing in a tree without symlinks; the check spares it a canonicalization.
+            let host = self.paths.has_symlinks && self.is_host_path(&abs);
+            return Some(Lookup {
+                path: abs,
+                info: None,
+                entry: None,
+                use_base: host || self.kind == Kind::Layer,
+                followed_symlink: false,
+                untouched: walk.node.is_none(),
+            });
         }
         let resolved = self.resolve_path(path)?;
         let mut result = Lookup {
@@ -904,56 +922,6 @@ impl RequestFileSystem {
             result.use_base = true;
         }
         Some(result)
-    }
-
-    /// `lookup_path` when the tree has no symlink (the common case, e.g. a layer of a few files), in one walk of
-    /// the tree and one canonicalization. `resolve_path` would find no symlink to follow and no host symlink, so
-    /// `path` resolves to itself and its second `local` lookup repeats the first.
-    fn lookup_path_without_symlinks(&self, path: &str) -> Option<Lookup> {
-        let abs = self.to_absolute_path(path);
-        let canonical = tspath::to_path_cow(&abs, &self.current_directory, self.cs);
-        let mut fallback = Fallback::Inherit;
-        let mut node = Some(&*self.paths);
-        let mut file_ancestor = false;
-        for_each_ancestor(&canonical, |a| {
-            let Some(n) = node else { return false };
-            if n.fallback != Fallback::Inherit {
-                fallback = n.fallback;
-            }
-            node = n.children.get(a).map(|c| &**c);
-            if a.len() != canonical.len()
-                && matches!(node.and_then(|n| n.entry.as_deref()), Some(Entry::File { .. }))
-            {
-                file_ancestor = true;
-            }
-            true
-        });
-        if let Some(n) = node
-            && n.fallback != Fallback::Inherit
-        {
-            fallback = n.fallback;
-        }
-        if let Some(e) = node.and_then(|n| n.entry.clone()) {
-            return Some(Lookup {
-                path: abs,
-                info: e.info(),
-                entry: Some(e),
-                use_base: false,
-                followed_symlink: false,
-                untouched: false,
-            });
-        }
-        if fallback == Fallback::Missing || file_ancestor {
-            return None;
-        }
-        Some(Lookup {
-            path: abs,
-            info: None,
-            entry: None,
-            use_base: self.kind == Kind::Layer,
-            followed_symlink: false,
-            untouched: node.is_none(),
-        })
     }
 
     fn mutation_path(&self, path: &str) -> Option<String> {

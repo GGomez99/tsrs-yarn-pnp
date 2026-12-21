@@ -355,10 +355,6 @@ pub struct Scanner {
     skip_trivia: bool,
     pub(crate) state: ScannerState,
     comment_directives: Vec<CommentDirective>,
-
-    number_cache: FxHashMap<&'static str, &'static str>,
-    hex_number_cache: FxHashMap<&'static str, &'static str>,
-    hex_digit_cache: FxHashMap<&'static str, &'static str>,
 }
 
 // Like Oxc's byte handlers, dispatch out of the token loop so simple tokens do not
@@ -555,33 +551,11 @@ impl Scanner {
     }
 
     pub fn reset(&mut self) {
-        let mut number_cache = std::mem::take(&mut self.number_cache);
-        let mut hex_number_cache = std::mem::take(&mut self.hex_number_cache);
-        let mut hex_digit_cache = std::mem::take(&mut self.hex_digit_cache);
-        number_cache.clear();
-        hex_number_cache.clear();
-        hex_digit_cache.clear();
         *self = Scanner::default_scanner();
-        self.number_cache = number_cache;
-        self.hex_number_cache = hex_number_cache;
-        self.hex_digit_cache = hex_digit_cache;
     }
 
     pub fn text(&self) -> &'static str {
         self.text
-    }
-
-    /// A number cache entry outlives a rolled-back parse (notes/mem-recycle.md): pin the arena unless both strings are
-    /// slices of the source text (or empty), which no rewind can discard. Lazily parsed declaration-file member lists
-    /// are discarded by a rewind too (notes/mem-lazy-dts-members.md), and most numbers are source slices.
-    fn pin_unless_source(&self, key: &str, value: &str) {
-        let in_text = |s: &str| {
-            let (p, t) = (s.as_ptr() as usize, self.text.as_ptr() as usize);
-            s.is_empty() || (p >= t && p + s.len() <= t + self.text.len())
-        };
-        if !in_text(key) || !in_text(value) {
-            tsrs_core::arena_pin();
-        }
     }
 
     pub fn token(&self) -> Kind {
@@ -608,6 +582,11 @@ impl Scanner {
         &self.text[self.state.token_start as usize..self.state.pos as usize]
     }
 
+    /// Returns the token value as valid UTF-8. Cooked strings and template parts
+    /// escape both unpaired UTF-16 surrogates and literal U+FDD0..=U+FDEF characters.
+    /// To recover their JS value, advance by the byte count returned by
+    /// [`stringutil::decode_js_string_rune`]. A result above U+FFFF contributes
+    /// [`stringutil::code_point_to_surrogate_pair`], every other result one code unit.
     pub fn token_value(&self) -> &'static str {
         self.state.token_value
     }
@@ -1308,24 +1287,13 @@ impl Scanner {
                 if self.char_at(1) == Some(b'X') || self.char_at(1) == Some(b'x') {
                     let start = self.state.pos;
                     self.state.pos += 2;
-                    let mut digits = self.scan_hex_digits(1, true, true);
-                    if digits.is_empty() {
+                    let digits = self.scan_hex_digits(1, true, true);
+                    self.state.token_value = if digits.is_empty() {
                         self.error(&diagnostics::HEXADECIMAL_DIGIT_EXPECTED);
-                        digits = "0";
-                    }
-                    let raw_text = self.slice(start, self.state.pos);
-                    if raw_text.starts_with("0x") && &raw_text[2..] == digits {
-                        self.state.token_value = raw_text;
-                    } else if let Some(&cached_value) = self.hex_number_cache.get(digits) {
-                        self.state.token_value = cached_value;
+                        "0x0"
                     } else {
-                        let mut value = ArenaStringBuilder::with_capacity(2 + digits.len());
-                        value.push_str("0x");
-                        value.push_str(digits);
-                        self.state.token_value = value.into_str();
-                        self.pin_unless_source(digits, self.state.token_value);
-                        self.hex_number_cache.insert(digits, self.state.token_value);
-                    }
+                        Self::canonical_hex_number(self.slice(start, self.state.pos), digits)
+                    };
                     self.state.token_flags |= TokenFlags::HexSpecifier;
                     break 'digit self.scan_big_int_suffix();
                 }
@@ -2371,6 +2339,14 @@ impl Scanner {
         None
     }
 
+    fn cooked_text(&self, start: u32, end: u32) -> &'static str {
+        // Keep unescaped literals as source slices. Only literal noncharacters need quoting.
+        match stringutil::encode_js_string(self.slice(start, end)) {
+            Cow::Borrowed(text) => text,
+            Cow::Owned(value) => alloc_str(&value),
+        }
+    }
+
     fn scan_string(&mut self, jsx_attribute_string: bool) -> &'static str {
         let quote = self.char().expect("scan_string starts at a quote");
         if quote == b'\'' {
@@ -2392,7 +2368,7 @@ impl Scanner {
         if self.char() == Some(quote) {
             let end = self.state.pos;
             self.state.pos += 1;
-            return if start == end { "" } else { self.slice(start, end) };
+            return if start == end { "" } else { self.cooked_text(start, end) };
         }
         self.scan_string_slow(quote, start, table)
     }
@@ -2429,7 +2405,7 @@ impl Scanner {
             .map_or(16, |offset| (self.state.pos - start) as usize + offset);
         let mut sb = ArenaStringBuilder::with_capacity(capacity);
         loop {
-            sb.push_str(self.slice(start, self.state.pos));
+            sb.push_str(&stringutil::encode_js_string(self.slice(start, self.state.pos)));
             let Some(ch) = self.char() else {
                 self.state.token_flags |= TokenFlags::Unterminated;
                 self.error(&diagnostics::UNTERMINATED_STRING_LITERAL);
@@ -2497,7 +2473,7 @@ impl Scanner {
                 let so_far = (self.state.pos - start) as usize;
                 let buf = parts
                     .get_or_insert_with(|| ArenaStringBuilder::with_capacity((so_far * 2).max(16)));
-                buf.push_str(self.slice(start, self.state.pos));
+                buf.push_str(&stringutil::encode_js_string(self.slice(start, self.state.pos)));
                 let flags = EscapeSequenceScanningFlags::String
                     | if should_emit_invalid_escape_error {
                         EscapeSequenceScanningFlags::ReportErrors
@@ -2515,7 +2491,7 @@ impl Scanner {
                 let so_far = (self.state.pos - start) as usize;
                 let buf = parts
                     .get_or_insert_with(|| ArenaStringBuilder::with_capacity((so_far * 2).max(16)));
-                buf.push_str(self.slice(start, self.state.pos));
+                buf.push_str(&stringutil::encode_js_string(self.slice(start, self.state.pos)));
                 self.state.pos += 1;
                 if self.char() == Some(b'\n') {
                     self.state.pos += 1;
@@ -2536,9 +2512,9 @@ impl Scanner {
         end: u32,
     ) {
         self.state.token_value = match parts.take() {
-            None => self.slice(start, end),
+            None => self.cooked_text(start, end),
             Some(mut buf) => {
-                buf.push_str(self.slice(start, end));
+                buf.push_str(&stringutil::encode_js_string(self.slice(start, end)));
                 buf.into_str()
             }
         };
@@ -2681,7 +2657,7 @@ impl Scanner {
                         self.state.pos = saved_pos;
                     }
                 }
-                // Lone surrogate: encode as CESU-8 so it survives losslessly. In a
+                // Preserve lone surrogates in the cooked value. In a
                 // non-unicode regex this also lets scanClassRanges compare it numerically.
                 Cow::Owned(stringutil::encode_js_string_rune(code_point))
             }
@@ -2735,7 +2711,7 @@ impl Scanner {
                     // Single ASCII characters are always slices of the text.
                     return Cow::Borrowed(self.slice(self.state.pos - 1, self.state.pos));
                 }
-                Cow::Owned(rune_string(ch))
+                Cow::Owned(stringutil::encode_js_string_rune(ch))
             }
         }
     }
@@ -3123,33 +3099,22 @@ impl Scanner {
         if digit_count < min_count {
             return "";
         }
-        let digits = self.slice(start, self.state.pos);
-        let has_separator = memchr::memchr(b'_', digits.as_bytes()).is_some();
-        let has_uppercase = digits.bytes().any(|b| b.is_ascii_uppercase());
-        if !has_separator && !has_uppercase {
-            return digits;
+        self.slice(start, self.state.pos)
+    }
+
+    /// `0x` and the `digits` of the literal `raw` in lowercase without separators, reusing `raw` when it is already
+    /// canonical. Go caches this and `canonical_number` per file; here a canonical literal is its source slice, and a
+    /// cached string would have to pin the arena against a rolled-back parse (notes/perf-scanner-numeric-identity.md).
+    fn canonical_hex_number(raw: &'static str, digits: &str) -> &'static str {
+        if raw.starts_with("0x") && !digits.bytes().any(|b| b == b'_' || b.is_ascii_uppercase()) {
+            return raw;
         }
-        if let Some(&cached) = self.hex_digit_cache.get(digits) {
-            cached
-        } else {
-            let original = digits;
-            let has_separator = self.state.token_flags.intersects(TokenFlags::ContainsSeparator);
-            let has_uppercase = digits.bytes().any(|b| b.is_ascii_uppercase());
-            let digits = if has_separator || has_uppercase {
-                let mut result = ArenaStringBuilder::with_capacity(digits.len());
-                for byte in digits.bytes() {
-                    if byte != b'_' {
-                        result.push(byte.to_ascii_lowercase() as char);
-                    }
-                }
-                result.into_str()
-            } else {
-                digits
-            };
-            self.pin_unless_source(original, digits);
-            self.hex_digit_cache.insert(original, digits);
-            digits
+        let mut value = ArenaStringBuilder::with_capacity(raw.len());
+        value.push_str("0x");
+        for byte in digits.bytes().filter(|&b| b != b'_') {
+            value.push(byte.to_ascii_lowercase() as char);
         }
+        value.into_str()
     }
 
     fn scan_binary_or_octal_digits(&mut self, base: u8, prefix: &str) -> (&'static str, bool) {
@@ -3214,17 +3179,7 @@ impl Scanner {
             self.state.pos += 1;
             return Kind::BigIntLiteral;
         }
-        if let Some(&cached) = self.number_cache.get(self.state.token_value) {
-            self.state.token_value = cached;
-        } else {
-            let original = self.state.token_value;
-            let token_value = Self::canonical_number(original);
-            if token_value != original {
-                self.pin_unless_source(original, token_value);
-                self.number_cache.insert(original, token_value);
-            }
-            self.state.token_value = token_value;
-        }
+        self.state.token_value = Self::canonical_number(self.state.token_value);
         Kind::NumericLiteral
     }
 
@@ -3600,6 +3555,10 @@ pub fn get_string_literal_source_offset(
                     EscapeSequenceScanningFlags::String | EscapeSequenceScanningFlags::ReportErrors,
                 )
                 .len();
+        } else if contents.as_bytes()[s.state.pos as usize] == 0xEF {
+            let (r, size) = decode_rune(&contents.as_bytes()[s.state.pos as usize..]);
+            s.state.pos += size as u32;
+            value += stringutil::encode_js_string_rune(r).len();
         } else if is_template && contents.as_bytes()[s.state.pos as usize] == b'\r' {
             // Template values normalize CR and CRLF to LF.
             s.state.pos += 1;

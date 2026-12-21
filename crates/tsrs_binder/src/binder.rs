@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use bitflags::bitflags;
 use rustc_hash::FxHashSet;
 use tsrs_ast as ast;
@@ -6,7 +8,7 @@ use tsrs_ast::{
     Diagnostic, DiagnosticExt, FlowFlags, FlowList, FlowNode, Kind, ModifierFlags, Node, NodeFlags,
     NodeList, SourceFile, Symbol, SymbolFlags, SymbolTable,
 };
-use tsrs_core::{OwnedCell, P, PatternKind, alloc_str, tspath};
+use tsrs_core::{OwnedCell, P, PatternKind, alloc_str, alloc_uninit_slice, tspath};
 use tsrs_diagnostics as diagnostics;
 use tsrs_diagnostics::Message;
 use tsrs_scanner as scanner;
@@ -79,6 +81,10 @@ struct Binder {
     bind_diagnostics: Vec<P<Diagnostic>>,
 
     seen_common_js_module_indicator: bool,
+
+    /// Unused slots for one-element `symbol.declarations` slices. The arena aligns most allocations to 8 bytes, so
+    /// a slice that holds a single 4-byte handle would waste as much again.
+    single_declarations: &'static mut [MaybeUninit<P<Node>>],
 }
 
 struct ActiveLabel {
@@ -127,9 +133,9 @@ pub fn enable_lazy_dts() {
 /// diagnostics of files it does not check (only lists of such files are lazy), and `--extendedDiagnostics` counts only
 /// the symbols of lists bound while their file was bound (lists bound here, on first read, are not counted).
 fn bind_lazy_list(record: &LazyNodeList, file: P<SourceFile>, nodes: &'static [P<Node>]) {
-    let ctx = *record.bind_context().expect("a deferred list's binder state");
-    let mut b = Binder::new_for_lazy_list(file, ctx.unreachable_flow);
-    b.bind_lazy_members(ctx, nodes, false);
+    let ctx = record.bind_context().expect("a deferred list's binder state");
+    let mut b = Binder::new_for_lazy_list(file, &ctx);
+    b.bind_each(nodes);
     if !b.bind_diagnostics.is_empty() {
         record.set_bind_diagnostics(tsrs_core::alloc_slice(&b.bind_diagnostics));
     }
@@ -145,9 +151,18 @@ fn new_flow_node_value(
 }
 
 impl Binder {
-    fn new_for_lazy_list(file: P<SourceFile>, unreachable_flow: P<FlowNode>) -> Binder {
-        let mut b = Binder::new_with(file, unreachable_flow, Vec::new());
-        b.symbol_count = 0;
+    /// A binder in the state recorded at a deferred lazy list, to bind the list's members. Its container chain is
+    /// empty: the members' containers are chained among themselves but not into the file's chain. Lists deferred one
+    /// after another record the same `last_container`, so two threads forcing two of them would write that node's
+    /// `next_container` at once (a data race that `ThreadSanitizer` reported in `fileregions::force_shared_lists`).
+    /// Only declaration files have lazy lists, and the chain is read only for emitted files (`tsrs_printer` name
+    /// generator), so nothing reads these links. The file's own binder links them in (`force_pending_lazy_list`).
+    fn new_for_lazy_list(file: P<SourceFile>, ctx: &LazyBindContext) -> Binder {
+        let mut b = Binder::new_with(file, ctx.unreachable_flow, Vec::new());
+        b.container = ctx.container;
+        b.this_container = ctx.this_container;
+        b.block_scope_container = ctx.block_scope_container;
+        b.current_flow = ctx.current_flow;
         b
     }
 
@@ -189,7 +204,16 @@ impl Binder {
             expando_assignments: Vec::new(),
             bind_diagnostics,
             seen_common_js_module_indicator: false,
+            single_declarations: &mut [],
         }
+    }
+
+    fn new_single_declaration(&mut self, declaration: P<Node>) -> &'static [P<Node>] {
+        if self.single_declarations.is_empty() {
+            self.single_declarations = alloc_uninit_slice::<_, 8>();
+        }
+        let slot = self.single_declarations.split_off_first_mut().unwrap();
+        std::slice::from_ref(slot.write(declaration))
     }
 
     fn container(&self) -> P<Node> {
@@ -2491,7 +2515,7 @@ impl Binder {
         if (*locals).get(name).is_none() {
             let symbol = self
                 .new_symbol(SymbolFlags::FunctionScopedVariable | SymbolFlags::ModuleExports, name);
-            symbol.set_declarations(&[self.file.as_node()]);
+            symbol.set_declarations_static(self.new_single_declaration(self.file.as_node()));
             symbol.set_value_declaration(Some(self.file.as_node()));
             if name == "module" {
                 let exports_property =
@@ -2652,90 +2676,32 @@ impl Binder {
     }
 
     /// A declaration is about to merge into a symbol whose earlier declaration has a deferred member list: bind that
-    /// list first, so the symbol's tables get their entries in source order (as if it had never been lazy).
+    /// list first, so the symbol's tables get their entries in source order (as if it had never been lazy). The
+    /// members are bound by a binder of their own in the state recorded at the list (as a later reader's would be,
+    /// `bind_lazy_list`); containers they add to the container chain are linked in where the list is, before the
+    /// containers bound after it, and their symbols and bind diagnostics count as this binder's.
     fn force_pending_lazy_list(&mut self, record: &'static LazyNodeList) {
         let file = self.file;
         record.force_inline(file, &mut |nodes| {
             let ctx = record.bind_context().expect("a deferred list's binder state");
-            self.bind_lazy_members(*ctx, nodes, true);
+            let mut b = Binder::new_for_lazy_list(file, &ctx);
+            b.last_container = ctx.last_container;
+            let next = ctx
+                .last_container
+                .and_then(|c| c.locals_container_data().unwrap().next_container.get());
+            b.bind_each(nodes);
+            if b.last_container != ctx.last_container
+                && let Some(last) = b.last_container
+            {
+                last.locals_container_data().unwrap().next_container.set(next);
+                // The list was the end of the chain so far: what it added is the end now.
+                if self.last_container == ctx.last_container && next.is_none() {
+                    self.last_container = Some(last);
+                }
+            }
+            self.symbol_count += b.symbol_count;
+            self.bind_diagnostics.append(&mut b.bind_diagnostics);
         });
-    }
-
-    /// Binds the members of a deferred lazy list with the binder state recorded at the list, then puts this binder's
-    /// state back. With `splice` (the file's own binder, `force_pending_lazy_list`), containers the members add to the
-    /// container chain are linked in where the list is, before the containers bound after it.
-    ///
-    /// Without it (a list forced after its file was bound, on any thread: `bind_lazy_list`), the members' containers
-    /// are chained among themselves but not into the file's chain. Lists deferred one after another record the same
-    /// `last_container`, so two threads forcing two of them would write that node's `next_container` at once (a data
-    /// race that `ThreadSanitizer` reported in `fileregions::force_shared_lists`). Only declaration files have lazy lists, and
-    /// the chain is read only for emitted files (`tsrs_printer` name generator), so nothing reads these links.
-    fn bind_lazy_members(&mut self, ctx: LazyBindContext, nodes: &'static [P<Node>], splice: bool) {
-        let saved = (
-            self.container,
-            self.this_container,
-            self.block_scope_container,
-            self.last_container,
-            self.current_flow,
-            self.unreachable_flow,
-            self.current_break_target,
-            self.current_continue_target,
-            self.current_return_target,
-            self.current_true_target,
-            self.current_false_target,
-            self.current_exception_target,
-            self.pre_switch_case_flow,
-        );
-        let saved_labels = std::mem::take(&mut self.active_label_list);
-        let saved_in_assignment_pattern = self.in_assignment_pattern;
-        self.container = ctx.container;
-        self.this_container = ctx.this_container;
-        self.block_scope_container = ctx.block_scope_container;
-        self.last_container = if splice { ctx.last_container } else { None };
-        self.current_flow = ctx.current_flow;
-        self.unreachable_flow = ctx.unreachable_flow;
-        self.current_break_target = None;
-        self.current_continue_target = None;
-        self.current_return_target = None;
-        self.current_true_target = None;
-        self.current_false_target = None;
-        self.current_exception_target = None;
-        self.pre_switch_case_flow = None;
-        self.in_assignment_pattern = false;
-        let next = if splice {
-            ctx.last_container.and_then(|c| c.locals_container_data().unwrap().next_container.get())
-        } else {
-            None
-        };
-        self.bind_each(nodes);
-        let last = self.last_container;
-        if splice
-            && last != ctx.last_container
-            && let Some(last) = last
-        {
-            last.locals_container_data().unwrap().next_container.set(next);
-        }
-        (
-            self.container,
-            self.this_container,
-            self.block_scope_container,
-            self.last_container,
-            self.current_flow,
-            self.unreachable_flow,
-            self.current_break_target,
-            self.current_continue_target,
-            self.current_return_target,
-            self.current_true_target,
-            self.current_false_target,
-            self.current_exception_target,
-            self.pre_switch_case_flow,
-        ) = saved;
-        self.active_label_list = saved_labels;
-        self.in_assignment_pattern = saved_in_assignment_pattern;
-        // The list was the end of the chain so far: what it added is the end now.
-        if splice && saved.3 == ctx.last_container && next.is_none() {
-            self.last_container = last;
-        }
     }
 
     fn bind_each_child(&mut self, node: P<Node>) {
@@ -3767,7 +3733,9 @@ impl Binder {
         }
         symbol.flags.set(symbol.flags.get() | symbol_flags);
         node.declaration_data().unwrap().symbol.set(Some(symbol));
-        if !symbol.declarations().contains(&node) {
+        if symbol.declarations().is_empty() {
+            symbol.set_declarations_static(self.new_single_declaration(node));
+        } else if !symbol.declarations().contains(&node) {
             symbol.append_declarations(&[node]);
         }
         // On merge of const enum module with class or function, reset const enum only flag (namespaces will already recalculate)

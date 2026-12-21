@@ -26,7 +26,8 @@ use tsrs_tsoptions as tsoptions;
 
 use crate::checkerpool::Context;
 use crate::file_include::{
-    AutomaticTypeDirectiveFileData, FileIncludeKind, FileIncludeReason, SyntheticImportKind,
+    AutomaticTypeDirectiveFileData, FileIncludeKind, FileIncludeReason, ReferenceKind,
+    SyntheticImportKind,
 };
 use crate::filesparser::{FilesParser, ParseTask, ResolvedRef, TaskId, package_id_ref};
 use crate::host::CompilerHost;
@@ -96,7 +97,7 @@ pub(crate) struct FileLoader {
 #[derive(Default)]
 pub struct ContentMapperBookkeeping {
     content_mapper_failures: FxHashMap<usize, usize>,
-    content_mapper_init_failed: FxHashSet<usize>,
+    content_mapper_unavailable_set: FxHashSet<usize>,
     pub(crate) content_mapper_diagnostics: Vec<P<Diagnostic>>,
 }
 
@@ -243,6 +244,7 @@ pub(crate) fn process_all_program_files(
         compiler_options,
         typings_location: opts.typings_location.clone(),
         project_name: opts.project_name.clone(),
+        mapped_project_sources: project_references.mapper.content_mapped_sources(),
         extra_extensions: content_mapper_extensions.clone(),
         content_mapper_file_matcher: Some(opts.config.get().content_mapper_file_matcher()),
         package_json_cache: None,
@@ -250,7 +252,7 @@ pub(crate) fn process_all_program_files(
     };
     let resolver: Box<dyn Resolver> = match &opts.create_module_resolver {
         Some(create) => create(resolver_options),
-        None => Box::new(module::new_resolver(resolver_options)),
+        None => Box::new(module::new_resolver(resolver_options).with_shared_paths()),
     };
     let mut loader = FileLoader {
         opts: opts.program_config(),
@@ -332,8 +334,7 @@ pub(crate) fn process_all_program_files(
         if ctx.is_canceled() {
             break;
         }
-        let mut reason = FileIncludeReason::new(FileIncludeKind::RootFile);
-        reason.index = index;
+        let reason = FileIncludeReason::new(FileIncludeKind::RootFile(index));
         loader.add_root_file_task_with(
             abs_path,
             resolved_file,
@@ -348,15 +349,13 @@ pub(crate) fn process_all_program_files(
         if compiler_options.lib.is_none() {
             let name = tsoptions::get_default_lib_file_name(&compiler_options);
             let lib_file = loader.path_for_lib_file(name);
-            let mut reason = FileIncludeReason::new(FileIncludeKind::LibFile);
-            reason.is_default_lib = true;
+            let reason = FileIncludeReason::new(FileIncludeKind::LibFile(None));
             loader.add_root_task(&lib_file.path.clone(), Some(lib_file), P::new(reason));
         } else {
             for (index, lib) in compiler_options.lib.as_deref().unwrap_or(&[]).iter().enumerate() {
                 if let Some(name) = tsoptions::get_lib_file_name(lib) {
                     let lib_file = loader.path_for_lib_file(&name);
-                    let mut reason = FileIncludeReason::new(FileIncludeKind::LibFile);
-                    reason.index = index;
+                    let reason = FileIncludeReason::new(FileIncludeKind::LibFile(Some(index)));
                     loader.add_root_task(&lib_file.path.clone(), Some(lib_file), P::new(reason));
                 }
                 // !!! error on unknown name
@@ -524,18 +523,16 @@ impl FileLoader {
                 resolution_mode,
                 None,
             );
-            type_resolutions_in_file.insert(
-                ModeAwareCacheKey { name: alloc_str(&name), mode: resolution_mode },
-                resolved,
-            );
+            type_resolutions_in_file
+                .insert(ModeAwareCacheKey::new(alloc_str(&name), resolution_mode), resolved);
             type_resolutions_trace.extend(trace);
             if resolved.is_resolved() {
-                let mut reason =
-                    FileIncludeReason::new(FileIncludeKind::AutomaticTypeDirectiveFile);
-                reason.automatic_type_directive = Some(P::new(AutomaticTypeDirectiveFileData {
-                    type_reference: name,
-                    package_id: resolved.package_id,
-                }));
+                let reason = FileIncludeReason::new(FileIncludeKind::AutomaticTypeDirectiveFile(
+                    P::new(AutomaticTypeDirectiveFileData {
+                        type_reference: name,
+                        package_id: resolved.package_id,
+                    }),
+                ));
                 to_parse.push(ResolvedRef {
                     file_name: std::borrow::Cow::Borrowed(resolved.resolved_file_name),
                     increase_depth: resolved.is_external_library_import,
@@ -544,12 +541,12 @@ impl FileLoader {
                     package_id: package_id_ref(&resolved.get().package_id),
                 });
             } else {
-                let mut reason =
-                    FileIncludeReason::new(FileIncludeKind::AutomaticTypeDirectiveFile);
-                reason.automatic_type_directive = Some(P::new(AutomaticTypeDirectiveFileData {
-                    type_reference: name.clone(),
-                    package_id: tsrs_module::PackageId::default(),
-                }));
+                let reason = FileIncludeReason::new(FileIncludeKind::AutomaticTypeDirectiveFile(
+                    P::new(AutomaticTypeDirectiveFileData {
+                        type_reference: name.clone(),
+                        package_id: tsrs_module::PackageId::default(),
+                    }),
+                ));
                 p_diagnostics.push(ProcessingDiagnostic::explaining(IncludeExplainingDiagnostic {
                     file: None,
                     diagnostic_reason: Some(P::new(reason)),
@@ -612,14 +609,14 @@ impl FileLoader {
             return None;
         }
         let is_root = self.tasks[t].include_reason.is_some_and(|r| r.is_root_file());
-        crate::fileregions::parse_task(is_root, || {
+        crate::fileregions::parse_task(is_root, self.opts.regions.as_ref(), || {
             self.source_file_parser().parse_source_file(self.parse_options_for_task(t))
         })
     }
 
     fn source_file_parser(&self) -> SourceFileParser<'_> {
         SourceFileParser {
-            opts: &self.opts,
+            project_references: self.project_references.mapper,
             host: &*self.host,
             content_mapper_mu: &self.content_mapper_mu,
         }
@@ -631,7 +628,7 @@ impl FileLoader {
 // (filesparser.rs `prefetch`), which Go's work group runs concurrently too.
 #[derive(Clone, Copy)]
 pub struct SourceFileParser<'a> {
-    opts: &'a ProgramConfig,
+    project_references: &'a ProjectReferenceFileMapper,
     host: &'a dyn CompilerHost,
     content_mapper_mu: &'a Mutex<ContentMapperBookkeeping>,
 }
@@ -642,8 +639,10 @@ impl SourceFileParser<'_> {
         &self,
         parse_options: SourceFileParseOptions,
     ) -> Option<P<SourceFile>> {
-        if self.opts.config.get_content_mapper_for_file_name(&parse_options.file_name).is_some() {
-            return self.parse_content_mapped_file(parse_options);
+        let config =
+            self.project_references.get_content_mapper_config_for_source(&parse_options.path).get();
+        if let Some(mapper) = config.get_content_mapper_for_file_name(&parse_options.file_name) {
+            return self.parse_content_mapped_file(parse_options, config, mapper);
         }
         self.host.get_source_file(parse_options)
     }
@@ -657,12 +656,14 @@ impl SourceFileParser<'_> {
     // maxContentMapperFailures, one program diagnostic reports that the mapper was disabled and subsequent
     // files are silently substituted with empty files. It returns nil only if the file cannot be read.
     // fileloader.go:443
-    fn parse_content_mapped_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
-        // A reference into the command line's `content_mappers()`, which the host and the bookkeeping key by address.
-        let mapper: &'static Mapper =
-            self.opts.config.get().get_content_mapper_for_file_name(&opts.file_name).unwrap();
+    fn parse_content_mapped_file(
+        &self,
+        opts: SourceFileParseOptions,
+        config: &tsoptions::ParsedCommandLine,
+        mapper: &'static Mapper,
+    ) -> Option<P<SourceFile>> {
         let label = mapper.diagnostic_name();
-        let transform_identity = self.get_content_mapper_transform_identity(mapper);
+        let transform_identity = self.get_content_mapper_transform_identity(config, mapper);
         if self.content_mapper_unavailable(Some(mapper)) {
             // The mapper failed initialization or exceeded its failure budget; add the file empty without re-reporting.
             return Some(self.empty_content_mapped_file(
@@ -675,11 +676,20 @@ impl SourceFileParser<'_> {
             Err(err) => {
                 let source_file =
                     self.empty_content_mapped_file(opts, &mapper.identity(), &transform_identity);
+                if err.is_project_unavailable() {
+                    let (file, loc) =
+                        tsoptions::get_content_mapper_diagnostic_location(config, mapper);
+                    self.record_content_mapper_unavailable(mapper, new_diagnostic(file, loc, &diagnostics::CONTENT_MAPPERS_REQUIRE_THE_RUN_EXTERNAL_CODE_COMMAND_LINE_FLAG_TO_BE_ENABLED, &[]));
+                    return Some(source_file);
+                }
                 // Go passes `transformError`, which is `err` itself: only a TransformError wraps another error.
                 if err.as_transform_error().is_some_and(|transform_error| {
                     transform_error.kind == TransformErrorKind::Initialize
                 }) {
-                    self.record_content_mapper_initialization_failure(mapper, label, &err);
+                    self.record_content_mapper_unavailable(
+                        mapper,
+                        content_mapper_initialization_diagnostic(label, &err),
+                    );
                     return Some(source_file);
                 }
                 if self.record_content_mapper_failure(mapper, label) {
@@ -935,16 +945,17 @@ impl SourceFileParser<'_> {
     // `Mapper::transform_identity` (an xxh3-128 fingerprint of the mapper's identity, its definition's options and the
     // compiler options it declared) as 32 hex digits.
     // fileloader.go:590
-    fn get_content_mapper_transform_identity(&self, mapper: &Mapper) -> String {
+    fn get_content_mapper_transform_identity(
+        &self,
+        config: &tsoptions::ParsedCommandLine,
+        mapper: &Mapper,
+    ) -> String {
         if let Some(project) = self.host.content_mapper_project()
             && let Ok(identity) = project.identity(mapper)
         {
             return identity;
         }
-        format!(
-            "{:032x}",
-            mapper.transform_identity(self.opts.config.compiler_options().as_deref())
-        )
+        format!("{:032x}", mapper.transform_identity(config.compiler_options().as_deref()))
     }
 
     // fileloader.go:599
@@ -1047,24 +1058,19 @@ impl SourceFileParser<'_> {
             return false;
         };
         let state = self.content_mapper_mu.lock().unwrap();
-        state.content_mapper_init_failed.contains(&mapper_key(mapper))
+        state.content_mapper_unavailable_set.contains(&mapper_key(mapper))
             || state.content_mapper_failures.get(&mapper_key(mapper)).copied().unwrap_or(0)
                 >= MAX_CONTENT_MAPPER_FAILURES
     }
 
     // fileloader.go:659
-    fn record_content_mapper_initialization_failure(
-        &self,
-        mapper: &Mapper,
-        label: &str,
-        err: &contentmapper::Error,
-    ) {
+    fn record_content_mapper_unavailable(&self, mapper: &Mapper, diagnostic: P<Diagnostic>) {
         let mut state = self.content_mapper_mu.lock().unwrap();
-        if state.content_mapper_init_failed.contains(&mapper_key(mapper)) {
+        if state.content_mapper_unavailable_set.contains(&mapper_key(mapper)) {
             return;
         }
-        state.content_mapper_init_failed.insert(mapper_key(mapper));
-        state.content_mapper_diagnostics.push(content_mapper_initialization_diagnostic(label, err));
+        state.content_mapper_unavailable_set.insert(mapper_key(mapper));
+        state.content_mapper_diagnostics.push(diagnostic);
     }
 
     // recordContentMapperFailure counts a transform failure for mapper. It returns whether the failure
@@ -1246,7 +1252,7 @@ impl FileLoader {
 impl PrefetchContext<'_> {
     pub(crate) fn source_file_parser(&self) -> SourceFileParser<'_> {
         SourceFileParser {
-            opts: self.opts,
+            project_references: self.project_references.mapper,
             host: self.host,
             content_mapper_mu: self.content_mapper_mu,
         }
@@ -1271,6 +1277,46 @@ fn tripleslash_reference_lookup(
         module_name,
     );
     (normalized_file_name, looked_up)
+}
+
+// Even after a CLI leaf's tree is retired, parse_source_file_keep_text retains its source.
+// Escaped and synthetic names can point into the tree's region instead.
+fn import_cache_key(
+    opts: &ProgramConfig,
+    file: P<SourceFile>,
+    name: &'static str,
+    mode: ResolutionMode,
+) -> ModeAwareCacheKey {
+    if opts.borrow_import_names {
+        let source = file.text().as_bytes().as_ptr_range();
+        let bytes = name.as_bytes().as_ptr_range();
+        if source.start <= bytes.start && bytes.end <= source.end {
+            return ModeAwareCacheKey::new(name, mode);
+        }
+    }
+    ModeAwareCacheKey::new(alloc_str(name), mode)
+}
+
+// The program caches cooked module specifiers, while the resolver receives
+// actual file names. Go's fs.ValidPath rejects unpaired WTF-8 surrogates.
+fn resolve_import(
+    resolver: &dyn Resolver,
+    module_name: &str,
+    file_name: &str,
+    mode: ResolutionMode,
+    redirect: Option<&dyn module::ResolvedProjectReference>,
+) -> Result<(P<ResolvedModule>, Vec<DiagAndArgs>), String> {
+    let bytes = tsrs_core::stringutil::js_string_as_wtf8(module_name);
+    let name = match &bytes {
+        std::borrow::Cow::Borrowed(_) => module_name,
+        std::borrow::Cow::Owned(value) => {
+            let Ok(name) = std::str::from_utf8(value) else {
+                return Ok((P::new(ResolvedModule::default()), Vec::new()));
+            };
+            name
+        }
+    };
+    resolver.resolve_module_name(name, file_name, mode, redirect)
 }
 
 // None once `cancel` is cancelled: Go checks the context before each module name (fileloader.go:885) and the partial
@@ -1341,10 +1387,8 @@ pub(crate) fn prefetch_resolutions(
             // A module declared in this file resolves locally, even if a package with the same name exists.
             if file.ambient_module_names().contains(&module_name) {
                 let resolved_module = P::new(ResolvedModule::default());
-                resolutions_in_file.insert(
-                    ModeAwareCacheKey { name: alloc_str(module_name), mode },
-                    resolved_module,
-                );
+                resolutions_in_file
+                    .insert(import_cache_key(opts, file, module_name, mode), resolved_module);
                 let trace = if options_for_file.trace_resolution.is_true() {
                     vec![DiagAndArgs {
                         message: &diagnostics::MODULE_0_WAS_RESOLVED_AS_LOCALLY_DECLARED_AMBIENT_MODULE_IN_FILE_1,
@@ -1360,7 +1404,7 @@ pub(crate) fn prefetch_resolutions(
                 }));
                 continue;
             }
-            let resolution = resolver.resolve_module_name(module_name, &file_name, mode, redirect);
+            let resolution = resolve_import(resolver, module_name, &file_name, mode, redirect);
             // As resolve_imports_and_module_augmentations inserts them, in the same order (a failed resolution gets a
             // default module).
             let resolved_module = match &resolution {
@@ -1368,7 +1412,7 @@ pub(crate) fn prefetch_resolutions(
                 Err(_) => P::new(ResolvedModule::default()),
             };
             resolutions_in_file
-                .insert(ModeAwareCacheKey { name: alloc_str(module_name), mode }, resolved_module);
+                .insert(import_cache_key(opts, file, module_name, mode), resolved_module);
             let mut prepared = None;
             if let Ok((resolved, _)) = &resolution
                 && resolved.is_resolved()
@@ -1386,7 +1430,7 @@ pub(crate) fn prefetch_resolutions(
                     let reason_path = *reason_path
                         .get_or_insert_with(|| tsrs_core::alloc_str(file.path().as_str()));
                     let include_reason = FileIncludeReason::new_referenced(
-                        FileIncludeKind::Import,
+                        ReferenceKind::Import,
                         reason_path,
                         Some(import_index),
                         SyntheticImportKind::None,
@@ -1449,6 +1493,22 @@ fn prepare_sub_task(
 
 impl FileLoader {
     pub(crate) fn is_supported_extension(&self, canonical_file_name: &str) -> bool {
+        let config = self
+            .project_references
+            .mapper
+            .get_content_mapper_config_for_source(&Path::from(canonical_file_name));
+        if config != self.opts.config {
+            let options = config.compiler_options();
+            let extensions = tsoptions::get_supported_extensions(
+                options.as_deref(),
+                &config.content_mapper_extensions(),
+            );
+            let extensions = tsoptions::get_supported_extensions_with_json_if_resolve_json_module(
+                options.as_deref(),
+                &extensions,
+            );
+            return is_supported_extension(&extensions, canonical_file_name);
+        }
         is_supported_extension(
             &self.supported_extensions_with_json_if_resolve_json_module,
             canonical_file_name,
@@ -1465,7 +1525,7 @@ impl FileLoader {
     ) -> Result<ResolvedRef, ProcessingDiagnostic> {
         let containing_path = self.to_path(containing_file);
         let include_reason = FileIncludeReason::new_referenced(
-            FileIncludeKind::ReferenceFile,
+            ReferenceKind::ReferenceFile,
             tsrs_core::alloc_str(containing_path.as_str()),
             Some(index),
             SyntheticImportKind::None,
@@ -1551,11 +1611,11 @@ impl FileLoader {
                 ),
             };
             type_resolutions_in_file.insert(
-                ModeAwareCacheKey { name: alloc_str(&ref_.file_name), mode: resolution_mode },
+                ModeAwareCacheKey::new(alloc_str(&ref_.file_name), resolution_mode),
                 resolved,
             );
             let include_reason = FileIncludeReason::new_referenced(
-                FileIncludeKind::TypeReferenceDirective,
+                ReferenceKind::TypeReferenceDirective,
                 task_path,
                 Some(index),
                 SyntheticImportKind::None,
@@ -1718,14 +1778,14 @@ impl FileLoader {
                         };
                         let resolved_module = P::new(ResolvedModule::default());
                         resolutions_in_file.insert(
-                            ModeAwareCacheKey { name: alloc_str(module_name), mode },
+                            import_cache_key(&self.opts, file, module_name, mode),
                             resolved_module,
                         );
                         resolutions_trace.extend(trace);
                         continue;
                     }
                     (
-                        self.resolver.resolve_module_name(module_name, &file_name, mode, redirect),
+                        resolve_import(&*self.resolver, module_name, &file_name, mode, redirect),
                         mode,
                         None,
                     )
@@ -1739,10 +1799,8 @@ impl FileLoader {
                         (P::new(ResolvedModule::default()), Vec::new())
                     }
                 };
-                resolutions_in_file.insert(
-                    ModeAwareCacheKey { name: alloc_str(module_name), mode },
-                    resolved_module,
-                );
+                resolutions_in_file
+                    .insert(import_cache_key(&self.opts, file, module_name, mode), resolved_module);
                 resolutions_trace.extend(trace);
 
                 if !resolved_module.is_resolved() {
@@ -1774,7 +1832,7 @@ impl FileLoader {
                             };
                         }
                         let include_reason = FileIncludeReason::new_referenced(
-                            FileIncludeKind::Import,
+                            ReferenceKind::Import,
                             self.tasks[t].reason_path(),
                             import_index,
                             synthetic,

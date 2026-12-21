@@ -2025,6 +2025,9 @@ impl Checker {
         self.diagnostic_adds = self.diagnostic_adds.wrapping_add(1);
         // Discard diagnostics created while at the maximum number of recursive TypeToString invocations.
         if self.serialization_level < MAX_SERIALIZATION_LEVEL {
+            if self.shared_results == crate::sharedresults::SharedResultsMode::On {
+                return self.add_diagnostic_while_sharing(diagnostic);
+            }
             return self.diagnostics.add(diagnostic);
         }
         diagnostic
@@ -3445,9 +3448,12 @@ impl Checker {
                     target_file = ast::get_source_file_of_module(resolved_module);
                 }
                 return target_file.is_some_and(|target_file| {
+                    // The declaration extension is a tail of the name, so a name without that tail skips the
+                    // base-name scan; it runs for every named import.
+                    let file_name = target_file.file_name();
                     ast::is_json_source_file(target_file)
-                        || tspath::get_declaration_file_extension(target_file.file_name())
-                            == ".d.json.ts"
+                        || (file_name.trim_end_matches(['/', '\\']).ends_with(".d.json.ts")
+                            && tspath::get_declaration_file_extension(file_name) == ".d.json.ts")
                 });
             }
         }

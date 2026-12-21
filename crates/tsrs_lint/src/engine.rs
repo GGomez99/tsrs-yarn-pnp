@@ -16,6 +16,7 @@ use tsrs_core::tspath;
 use tsrs_core::{
     CompilerOptions, JsxEmit, Locale, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate,
 };
+use tsrs_module::Resolver;
 use tsrs_tsoptions::{
     ExtendedConfigCache, ExtendedConfigCacheEntry, ParseConfigHost, ParsedCommandLine,
 };
@@ -53,6 +54,7 @@ struct Shared {
     // Module resolutions, one cache per set of resolution inputs (`Shared::module_resolution_cache`).
     module_resolutions:
         tsrs_core::collections::SyncMap<String, Arc<tsrs_module::SharedModuleResolutionCache>>,
+    type_directives: Mutex<FxHashMap<String, TypeDirectives>>,
     regions: Mutex<Vec<tsrs_core::arena::Region>>,
 }
 
@@ -192,10 +194,13 @@ impl CompilerHost for Host {
         let file = self.shared.keep_option(
             size.saturating_mul(10).saturating_add(4 << 10).min(64 << 20),
             || {
+                // Never as a root of the asking program: a root may get a file region (fileregions.rs), which that
+                // program frees, and this file outlives it.
                 // Bound here, in its region: a program that bound it later would bind it in a region of its own.
-                self.host
-                    .get_source_file(opts.clone())
-                    .inspect(|&f| tsrs_binder::bind_source_file(f))
+                tsrs_compiler::fileregions::parse_task(false, None, || {
+                    self.host.get_source_file(opts.clone())
+                })
+                .inspect(|&f| tsrs_binder::bind_source_file(f))
             },
         );
         self.shared.files.store(opts.clone(), file);
@@ -437,8 +442,8 @@ fn run_in_region(
         for path in file_configs.keys() {
             let resolved = tspath::get_normalized_absolute_path(path, cwd);
             match find_tsconfig_match(&resolved, host, &mut config_cache) {
-                Some((config_path, shadowed)) => {
-                    programs.entry(config_path).or_default().push((path.clone(), shadowed));
+                Some((config_path, candidate)) => {
+                    programs.entry(config_path).or_default().push((path.clone(), candidate));
                 }
                 None => unmatched.push(path.clone()),
             }
@@ -601,7 +606,7 @@ fn run_in_region(
     Ok(())
 }
 
-/// A program's result, output, rule timings, and any extension-shadowed files that turned out not to be imported.
+/// A program's result, output, rule timings, and any non-root candidates absent from the program.
 type Linted = (Result<(), String>, Vec<u8>, BTreeMap<String, (u64, u64)>, Vec<String>);
 
 const SHARED_POOL_MIN_PARALLEL_ROUND: usize = 128;
@@ -649,8 +654,7 @@ fn schedule_programs(
         };
         return (1, (0..programs.len()).collect(), vec![concurrency; programs.len()]);
     }
-    let budget = explicit
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
+    let budget = thread_budget();
     let workers = budget.min(programs.len()).clamp(1, MAX_PROGRAM_THREADS);
     let base_checkers = (budget / workers).max(1);
     let total_files: usize = programs.iter().map(|(_, files)| files.len()).sum();
@@ -721,16 +725,16 @@ fn lint_program(
         },
         |config| (Some(config), Vec::new()),
     );
-    let has_direct_files = files.iter().any(|(_, shadowed)| !shadowed);
-    let push_shadowed = |unmatched: &mut Vec<String>| {
-        for (name, shadowed) in files {
-            if *shadowed {
+    let has_direct_files = files.iter().any(|(_, candidate)| !candidate);
+    let push_candidates = |unmatched: &mut Vec<String>| {
+        for (name, candidate) in files {
+            if *candidate {
                 unmatched.push(name.clone());
             }
         }
     };
     if !diagnostics.is_empty() {
-        push_shadowed(unmatched);
+        push_candidates(unmatched);
         if has_direct_files {
             for diagnostic in diagnostics {
                 report_config_error(diagnostic, config_path, false, writer)?;
@@ -740,7 +744,7 @@ fn lint_program(
     }
     let config = config.ok_or_else(|| format!("couldn't read tsconfig at {config_path}"))?;
     if !config.errors.is_empty() && !options.suppress_program_diagnostics {
-        push_shadowed(unmatched);
+        push_candidates(unmatched);
         if has_direct_files {
             for diagnostic in &config.errors {
                 report_config_error(*diagnostic, config_path, false, writer)?;
@@ -760,8 +764,8 @@ fn lint_program(
     );
     let program_ref = program.program;
     let mut program_files = Vec::with_capacity(files.len());
-    for (name, shadowed) in files {
-        if *shadowed && program_ref.get_source_file(name).is_none() {
+    for (name, candidate) in files {
+        if *candidate && program_ref.get_source_file(name).is_none() {
             unmatched.push(name.clone());
         } else {
             program_files.push(name.clone());
@@ -819,6 +823,7 @@ fn create_program(
     options.min_parallel_round_files = concurrency.min_parallel_round_files;
     options.use_source_of_project_reference = references;
     options.regions = Some(loader_regions);
+    options.leaf_files = tsrs_compiler::fileregions::enabled_mode();
     // The checkers' memory goes back with the program (`free_unshared_program`), before the next program's is built.
     options.checker_regions = true;
     // A content mapper changes the files a resolution sees, so its program keeps its resolutions to itself.
@@ -833,19 +838,37 @@ fn create_program(
                 .unwrap()
                 .disable_source_of_project_reference_redirect
                 .is_true();
-        (Arc::clone(shared), format!("{sources_for_references} {project_references:?}"))
+        format!("{sources_for_references} {project_references:?}")
     });
+    // Project references and content mappers can change which files the resolver sees.
+    let reuse_types = config.project_references().is_empty()
+        && config.content_mappers().is_empty()
+        && config.compiler_options().unwrap().types.is_some();
+    let shared = Arc::clone(shared);
     options.create_module_resolver = Some(Arc::new(move |mut resolver_options| {
         resolver_options.package_json_cache = Some(package_json_cache);
-        if let Some((shared, references)) = &shared_resolutions {
+        if let Some(references) = &shared_resolutions {
             resolver_options.shared_module_resolution_cache =
                 Some(shared.module_resolution_cache(&resolver_options, references));
         }
-        Box::new(tsrs_module::new_resolver(resolver_options))
+        let mut resolver = tsrs_module::new_resolver(resolver_options);
+        if reuse_types
+            && let Some(directives) =
+                shared.type_directives.lock().unwrap().remove(config.config_name())
+        {
+            resolver.type_ref_directive_resolution_cache = directives.resolutions;
+        }
+        Box::new(resolver)
     }));
     let program = tsrs_compiler::new_program(&Context::default(), options)
         .expect("a program without cancellation is always created");
     ProgramOwner { program, _content_mappers: content_mappers }
+}
+
+/// The threads a request may run at once: `RAYON_NUM_THREADS`, or the available cores.
+pub(crate) fn thread_budget() -> usize {
+    rayon_num_threads()
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
 }
 
 /// `RAYON_NUM_THREADS` (oxlint's thread count), when set to a positive integer.
@@ -904,6 +927,18 @@ fn run_program(
         if pooled { Ok(()) } else { Err("the program has no checker pool".into()) }
     };
     let declarations = payload.report_semantic && program.options().get_emit_declarations();
+    // As the CLI's `--noEmit` check does, a leaf file's tree and binder output go back to the system once nothing
+    // reads them any more (fileregions.rs): here after the file's rules, the last pass over it. No other file refers
+    // to a leaf, so no other file's check or rule reaches it, and the checkers' whole-program scans pass over it. The
+    // declaration pass reads every tree, so a request that runs it keeps them all.
+    let free_leaves = !declarations && tsrs_compiler::fileregions::classify(program);
+    // A file listed under two names is visited twice, so it is kept.
+    let mut visits: FxHashMap<P<SourceFile>, u32> = FxHashMap::default();
+    if free_leaves {
+        for &file in &lint_files {
+            *visits.entry(file).or_default() += 1;
+        }
+    }
     // Every file is type-checked before any rule runs: a rule's type query could otherwise hit an error before the
     // checking `tsrs --noEmit` does, and record it without a location (a global diagnostic) instead.
     for_each_file(&|checker, index, file, output, _| {
@@ -947,14 +982,24 @@ fn run_program(
         let configured = work[index].1;
         // Rules see a content-mapped file's virtual text, whose ranges and fixes do not apply to the file on disk.
         // oxlint does not send such files.
-        if configured.is_empty() || file.is_content_mapped() {
-            return Ok(());
+        let leaf = file.is_check_leaf();
+        if !(configured.is_empty() || file.is_content_mapped()) {
+            // This checker reads the leaf until its rules are done, as the one that checks it does.
+            checker.set_readable_leaf(leaf.then_some(file));
+            let linted = lint_file(program, file, configured, options, checker, file_timings);
+            checker.set_readable_leaf(None);
+            for diagnostic in linted? {
+                emit(&diagnostic, output)?;
+            }
         }
-        for diagnostic in lint_file(program, file, configured, options, checker, file_timings)? {
-            emit(&diagnostic, output)?;
+        if leaf && visits.get(&file) == Some(&1) {
+            tsrs_compiler::fileregions::free(program, file);
         }
         Ok(())
     })?;
+    if free_leaves {
+        tsrs_compiler::fileregions::pass_done();
+    }
     if let Some(error) = errors.into_inner().unwrap().into_iter().next() {
         return Err(error);
     }
@@ -1078,7 +1123,7 @@ fn report_type_error(
         &Diagnostic {
             range: original_range(diagnostic, file),
             message: RuleMessage {
-                id: format!("TS{}", diagnostic.code()),
+                id: diagnostic_id(diagnostic),
                 description: message_text(diagnostic)?,
                 help: String::new(),
             },
@@ -1102,7 +1147,7 @@ fn report_global_error(
     emit(
         &Diagnostic {
             message: RuleMessage {
-                id: format!("TS{}", diagnostic.code()),
+                id: diagnostic_id(diagnostic),
                 description: message_text(diagnostic)?,
                 help: String::new(),
             },
@@ -1112,6 +1157,14 @@ fn report_global_error(
         },
         writer,
     )
+}
+
+// The code of a diagnostic with its prefix, as `tsc` prints it (`diagnosticwriter.go` `diagnosticPrefix`): `"TS"` for
+// a compiler diagnostic, or `diagnostic.source()` when it is not empty.
+fn diagnostic_id(diagnostic: P<TsDiagnostic>) -> String {
+    let source = diagnostic.source();
+    let prefix = if source.is_empty() { "TS" } else { source };
+    format!("{prefix}{}", diagnostic.code())
 }
 
 // The message of a diagnostic with its message chain, one line for each message, as `tsc` prints it.
@@ -1189,9 +1242,61 @@ pub fn find_tsconfig(
     find_tsconfig_match(file, host, configs).map(|(path, _)| path)
 }
 
-/// Finds the tsconfig covering `file`. Returns `(config_path, shadowed)`, where `shadowed` is `true` when the file
-/// matched the config's `include`/`exclude` globs but was omitted from `file_names()` solely because a same-stem file
-/// with a higher-priority extension (e.g. `foo.ts` alongside `foo.tsx`) was included.
+struct TypeDirectives {
+    files: FxHashSet<tspath::Path>,
+    resolutions: tsrs_module::TypeRefDirectiveResolutionCache,
+}
+
+struct TypeDirectiveHost<'a> {
+    fs: &'a dyn FS,
+    directory: &'a str,
+}
+
+impl tsrs_module::ResolutionHost for TypeDirectiveHost<'_> {
+    fn fs(&self) -> &dyn FS {
+        self.fs
+    }
+
+    fn get_current_directory(&self) -> &str {
+        self.directory
+    }
+}
+
+// Mirror the file loader's automatic type directives: a name may resolve through typeRoots,
+// a package, or an extensionless path. Only the configured program can confirm membership.
+fn resolve_type_directives(host: &ConfigHost, options: P<CompilerOptions>) -> TypeDirectives {
+    let directory = tspath::get_directory_path(&options.config_file_path);
+    let containing_file =
+        tspath::combine_paths(&directory, &[tsrs_module::INFERRED_TYPES_CONTAINING_FILE]);
+    let resolution_host = TypeDirectiveHost { fs: &*host.fs, directory: &directory };
+    let mut resolver_options = tsrs_module::ResolverOptions::new(&resolution_host, options);
+    resolver_options.package_json_cache =
+        Some(host.shared.package_json_cache(&host.cwd, &*host.fs));
+    let resolver = tsrs_module::new_resolver(resolver_options);
+    let files = tsrs_module::get_automatic_type_directive_names(&options, &resolution_host)
+        .into_iter()
+        .filter_map(|name| {
+            let (resolved, _) = resolver.resolve_type_reference_directive(
+                &name,
+                &containing_file,
+                ModuleKind::NONE,
+                None,
+            );
+            resolved.is_resolved().then(|| {
+                tspath::to_path(
+                    resolved.resolved_file_name,
+                    &directory,
+                    host.fs.use_case_sensitive_file_names(),
+                )
+            })
+        })
+        .collect();
+    TypeDirectives { files, resolutions: resolver.type_ref_directive_resolution_cache }
+}
+
+/// Prefer a root, then an extension-shadowed file, then a declaration resolved through
+/// `compilerOptions.types`. A true second field means `lint_program` must confirm that
+/// the program actually contains the file before using its options.
 fn find_tsconfig_match(
     file: &str,
     host: &ConfigHost,
@@ -1201,6 +1306,8 @@ fn find_tsconfig_match(
     let mut visited = FxHashSet::default();
     let file_path = tspath::to_path(file, &host.cwd, host.fs.use_case_sensitive_file_names());
     let mut shadowed_match: Option<String> = None;
+    let declaration = tspath::is_declaration_file_name(file);
+    let mut type_configs = Vec::new();
     while let Some(config_path) = next {
         let mut queue = VecDeque::from([config_path.clone()]);
         let mut disable_solution_searching = false;
@@ -1246,15 +1353,35 @@ fn find_tsconfig_match(
                         shadowed_match = Some(path);
                     }
                 }
+                if declaration
+                    && !config.file_names().is_empty()
+                    && let Some(options) = config.compiler_options()
+                    && options.types.as_ref().is_some_and(|types| !types.is_empty())
+                {
+                    type_configs.push(options);
+                }
                 queue.extend(config.resolved_project_reference_paths().iter().cloned());
             }
         }
         if disable_solution_searching {
-            return shadowed_match.map(|path| (path, true));
+            break;
         }
         next = compute_config_file_name(&config_path, true, host);
     }
-    shadowed_match.map(|path| (path, true))
+    if let Some(path) = shadowed_match {
+        return Some((path, true));
+    }
+    // Only resolve types for otherwise unmatched declarations, once per config per request.
+    for options in type_configs {
+        let path = &options.config_file_path;
+        let mut cache = host.shared.type_directives.lock().unwrap();
+        let directives =
+            cache.entry(path.clone()).or_insert_with(|| resolve_type_directives(host, options));
+        if directives.files.contains(&file_path) {
+            return Some((path.clone(), true));
+        }
+    }
+    None
 }
 
 fn compute_config_file_name(file: &str, skip_directory: bool, host: &ConfigHost) -> Option<String> {

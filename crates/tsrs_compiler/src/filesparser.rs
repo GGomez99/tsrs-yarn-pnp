@@ -13,7 +13,7 @@ use tsrs_module::{
 use tsrs_tsoptions as tsoptions;
 
 use crate::checkerpool::Context;
-use crate::file_include::{FileIncludeKind, FileIncludeReason, SyntheticImportKind};
+use crate::file_include::{FileIncludeKind, FileIncludeReason, ReferenceKind, SyntheticImportKind};
 use crate::fileloader::{
     DuplicateSourceFile, FileLoader, JsxRuntimeImportSpecifier, LibFile, PrefetchedResolutions,
     ProcessedFiles, RedirectsFile, parse_options_for, prefetch_resolutions, source_file_meta_data,
@@ -159,8 +159,9 @@ fn task_needs_parse(loader: &FileLoader, t: TaskId) -> bool {
     if tspath::has_extension(&task.normalized_file_path) {
         if !task.is_content_mapper_supplemental
             && loader
-                .opts
-                .config
+                .project_references
+                .mapper
+                .get_content_mapper_config_for_source(&task.path)
                 .content_mapper_file_matcher()
                 .is_unclaimed(&task.normalized_file_path)
         {
@@ -208,8 +209,9 @@ fn load(ctx: &Context, t: TaskId, loader: &mut FileLoader) {
         && tspath::has_extension(&loader.tasks[t].normalized_file_path)
     {
         if loader
-            .opts
-            .config
+            .project_references
+            .mapper
+            .get_content_mapper_config_for_source(&loader.tasks[t].path)
             .content_mapper_file_matcher()
             .is_unclaimed(&loader.tasks[t].normalized_file_path)
         {
@@ -325,7 +327,7 @@ fn load(ctx: &Context, t: TaskId, loader: &mut FileLoader) {
                 return;
             }
             let include_reason = FileIncludeReason::new_referenced(
-                FileIncludeKind::LibReferenceDirective,
+                ReferenceKind::LibReferenceDirective,
                 loader.tasks[t].reason_path(),
                 Some(index),
                 SyntheticImportKind::None,
@@ -358,8 +360,9 @@ fn load(ctx: &Context, t: TaskId, loader: &mut FileLoader) {
         let mut sub_task = ParseTask::new(supplemental.file_name());
         sub_task.file = Some(supplemental);
         sub_task.is_content_mapper_supplemental = true;
-        let mut include_reason = FileIncludeReason::new(FileIncludeKind::ContentMapperSupplemental);
-        include_reason.canonical_source_file = Some(P::new(loader.tasks[t].path.clone()));
+        let include_reason = FileIncludeReason::new(FileIncludeKind::ContentMapperSupplemental(
+            P::new(loader.tasks[t].path.clone()),
+        ));
         sub_task.include_reason = Some(P::new(include_reason));
         loader.tasks.push(sub_task);
         let id = loader.tasks.len() - 1;
@@ -678,7 +681,11 @@ impl Speculation<'_> {
             &path,
             &metadata,
         ));
-        festats::timed(Cat::Bind, || file.map(crate::fileregions::bind));
+        festats::timed(Cat::Bind, || {
+            if let Some(file) = file {
+                crate::fileregions::bind(file, ctx.opts.regions.as_deref());
+            }
+        });
         let resolutions = festats::timed(Cat::Resolve, || {
             file.and_then(|file| prefetch_resolutions(self.cancel, ctx, file, &metadata))
                 .map(Box::new)
@@ -723,18 +730,19 @@ impl FilesParser {
         loader.files_parser.datas.reserve(tasks.len());
         Self::start(ctx, loader, tasks, 0);
         // Go's single-threaded work group runs the queued closures last-queued first (core/workgroup.go), a depth-first
-        // order that the rounds below do not keep. The program's files do not depend on it, but two outputs do, and
-        // for them the load runs Go's order:
+        // order that the rounds below do not keep. The program's files do not depend on it, but other outputs do, so a
+        // single-threaded load runs Go's order:
+        // - which package id a file keeps when it is reached with several (`pkg/sub` with a package.json of its own, and
+        //   `./sub/index` inside `pkg`), which decides the copies it is deduplicated with;
         // - which files a failing content mapper reports before the failure budget disables it (fileloader.go:681,
-        //   the tsc contentMapperFailures scenarios), single-threaded;
-        // - `--traceResolution`, at any checker count: a lookup traces as served "according to earlier cached
-        //   lookups" when an earlier resolution made it. Go's parallel order is a race; its single-threaded order is
-        //   the one deterministic reference. Traced resolutions run sequentially anyway (`prefetch`).
+        //   the tsc contentMapperFailures scenarios).
+        // Go's parallel order is a race. It mostly keeps the package ids that the rounds keep, so a parallel load uses
+        // them. `--traceResolution` runs the single-threaded order at any checker count, as the one deterministic
+        // reference: a lookup traces as served "according to earlier cached lookups" when an earlier resolution made
+        // it. Traced resolutions run sequentially anyway (`prefetch`).
         let trace_resolution =
             loader.opts.config.compiler_options().unwrap().trace_resolution.is_true();
-        if trace_resolution
-            || (loader.files_parser.single_threaded && !loader.content_mapper_extensions.is_empty())
-        {
+        if trace_resolution || loader.files_parser.single_threaded {
             while let Some(item) = loader.files_parser.queue.pop() {
                 Self::run_queued(ctx, loader, item);
             }
@@ -1026,18 +1034,23 @@ impl FilesParser {
                                 source_file_meta_data(opts, resolver, project_references, file_name)
                             })
                         };
-                        let file = crate::fileregions::parse_task(is_root, || {
-                            file_parser.parse_source_file(parse_options_for(
-                                host,
-                                project_references,
-                                file_name,
-                                &path,
-                                &metadata,
-                            ))
-                        });
+                        let file =
+                            crate::fileregions::parse_task(is_root, opts.regions.as_ref(), || {
+                                file_parser.parse_source_file(parse_options_for(
+                                    host,
+                                    project_references,
+                                    file_name,
+                                    &path,
+                                    &metadata,
+                                ))
+                            });
                         // Bind here too: the round is bound by file system calls, and the checkers would bind every
                         // file on the same pool later (binding depends only on the file).
-                        festats::timed(Cat::Bind, || file.map(crate::fileregions::bind));
+                        festats::timed(Cat::Bind, || {
+                            if let Some(file) = file {
+                                crate::fileregions::bind(file, opts.regions.as_deref());
+                            }
+                        });
                         if let Some(file) = file {
                             apply_virtual_file_name(&mut metadata, file);
                         }
@@ -1501,10 +1514,10 @@ impl FilesParser {
             let mut cache = ModeAwareCache::default();
             if let Some(resolution) = value.resolution {
                 cache.insert(
-                    tsrs_module::ModeAwareCacheKey {
-                        name: tsrs_core::alloc_str(&value.library_name),
-                        mode: ModuleKind::COMMON_JS,
-                    },
+                    tsrs_module::ModeAwareCacheKey::new(
+                        tsrs_core::alloc_str(&value.library_name),
+                        ModuleKind::COMMON_JS,
+                    ),
                     resolution,
                 );
             }

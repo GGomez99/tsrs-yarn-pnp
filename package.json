@@ -1,6 +1,6 @@
 {
   "name": "tsrs-tooling",
-  "version": "7.1.0-rc.3",
+  "version": "7.1.0",
   "private": true,
   "publishConfig": {
     "tag": "latest"
@@ -34,7 +34,6 @@
     "gen:contentmapper": "node tools/gen-contentmapper/gen.mjs",
     "gen:tsoptions": "node tools/gen-tsoptions/gen_decls.mjs",
     "gen:tsconfig-tests": "node tools/gen-tsoptions/gen_tsconfig_tests.mjs",
-    "gen:signatures": "node tools/sigs-from-rust.mjs",
     "localization:check": "node tools/gen-diagnostics/check_localizations.mjs",
     "localization:import": "node tools/gen-diagnostics/import_localization.mjs",
     "lsproto:check": "node tools/gen-lsproto/check.mjs",
@@ -124,7 +123,7 @@
     "wasm:serve-example": "node npm/tsrs-wasm/examples/browser/serve.mjs"
   },
   "devDependencies": {
-    "typescript": "7.1.1-rc",
+    "typescript": "7.1.2",
     "vite-plus": "catalog:",
     "void": "1.2.1"
   },
