@@ -2943,6 +2943,66 @@ fn no_unnecessary_condition_keeps_unicode_help_and_loop_option_fallbacks() {
 }
 
 #[test]
+fn no_unnecessary_condition_matches_regression_records() {
+    let Value::Array(cases) =
+        json::unmarshal(include_str!("../fixtures/no_unnecessary_condition/regressions.json"))
+            .unwrap()
+    else {
+        panic!()
+    };
+    let base = std::env::current_dir().unwrap().join("target/lint-condition-regressions");
+    let config = base.join("tsconfig.json").to_string_lossy().into_owned();
+    let file = base.join("a.ts").to_string_lossy().into_owned();
+    for case in cases {
+        let Value::Object(case) = case else { panic!() };
+        let Value::Bool(unchecked) = case["noUncheckedIndexedAccess"] else { panic!() };
+        let label = format!("{:?}, noUncheckedIndexedAccess: {unchecked}", case["name"]);
+        let config_text = format!(
+            r#"{{"compilerOptions":{{"strict":true,"target":"esnext","types":[],"noUncheckedIndexedAccess":{unchecked}}},"files":["a.ts"]}}"#
+        );
+        let payload = protocol::object([
+            ("version", Value::Integer(2)),
+            (
+                "configs",
+                Value::Array(vec![protocol::object([
+                    ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                    (
+                        "rules",
+                        Value::Array(vec![protocol::object([(
+                            "name",
+                            Value::String("no-unnecessary-condition".into()),
+                        )])]),
+                    ),
+                ])]),
+            ),
+            (
+                "source_overrides",
+                Value::Object(
+                    [
+                        (file.clone(), case["source"].clone()),
+                        (config.clone(), Value::String(config_text)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            ),
+        ]);
+        let Value::Array(expected) = &case["expected"] else { panic!() };
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|value| {
+                let Value::Object(mut diagnostic) = value.clone() else { panic!() };
+                diagnostic.insert("file_path", Value::String(file.clone()));
+                (protocol::MessageType::Diagnostic as u8, Value::Object(diagnostic))
+            })
+            .collect();
+        let (status, frames) = run(&payload, &["-fix-suggestions"]);
+        assert_eq!(status, 0, "{label}: {frames:?}");
+        assert_eq!(frames, expected, "{label}");
+    }
+}
+
+#[test]
 fn no_unnecessary_qualifier_resets_nested_suppression_and_keeps_utf8_fix_ranges() {
     let file = std::env::current_dir()
         .unwrap()
@@ -3299,6 +3359,74 @@ fn type_parameter_suggestions_replace_unicode_signature_and_body_references() {
             assert_eq!(suggestion["fixes"], json::unmarshal(&format!(r#"[{{"text":"(string | number)","range":{{"pos":{pos},"end":{end}}}}},{{"text":"string | number","range":{{"pos":{body_pos},"end":{body_end}}}}},{{"text":"","range":{{"pos":{remove_pos},"end":{remove_end}}}}}]"#)).unwrap());
         } else {
             assert!(!diagnostic.contains_key("suggestions"));
+        }
+    }
+}
+
+#[test]
+fn no_unnecessary_type_assertion_matches_regression_records() {
+    let Value::Array(cases) =
+        json::unmarshal(include_str!("../fixtures/no_unnecessary_type_assertion/regressions.json"))
+            .unwrap()
+    else {
+        panic!()
+    };
+    let base = std::env::current_dir().unwrap().join("target/lint-type-assertion-regressions");
+    let config = base.join("tsconfig.json").to_string_lossy().into_owned();
+    let file = base.join("a.ts").to_string_lossy().into_owned();
+    for case in cases {
+        let Value::Object(case) = case else { panic!() };
+        let name = &case["name"];
+        let payload = protocol::object([
+            ("version", Value::Integer(2)),
+            (
+                "configs",
+                Value::Array(vec![protocol::object([
+                    ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                    (
+                        "rules",
+                        Value::Array(vec![protocol::object([(
+                            "name",
+                            Value::String("no-unnecessary-type-assertion".into()),
+                        )])]),
+                    ),
+                ])]),
+            ),
+            (
+                "source_overrides",
+                Value::Object(
+                    [
+                        (file.clone(), case["source"].clone()),
+                        (
+                            config.clone(),
+                            Value::String(
+                                r#"{"compilerOptions":{"strict":true,"target":"esnext","types":[]},"files":["a.ts"]}"#
+                                    .into(),
+                            ),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            ),
+        ]);
+        let Value::Array(expected) = &case["expected"] else { panic!() };
+        let modes: [&[&str]; 4] =
+            [&[], &["-fix"], &["-fix-suggestions"], &["-fix", "-fix-suggestions"]];
+        assert_eq!(expected.len(), modes.len(), "{name:?}");
+        for (flags, expected) in modes.into_iter().zip(expected) {
+            let Value::Array(expected) = expected else { panic!() };
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|value| {
+                    let Value::Object(mut diagnostic) = value.clone() else { panic!() };
+                    diagnostic.insert("file_path", Value::String(file.clone()));
+                    (protocol::MessageType::Diagnostic as u8, Value::Object(diagnostic))
+                })
+                .collect();
+            let (status, frames) = run(&payload, flags);
+            assert_eq!(status, 0, "{flags:?}: {name:?}: {frames:?}");
+            assert_eq!(frames, expected, "{flags:?}: {name:?}");
         }
     }
 }
@@ -6924,15 +7052,10 @@ fn type_diagnostic_rendering_matches_go_utf8_truncation() {
     }
 }
 
-#[test]
-fn type_parameter_reference_traversal_matches_go_terminal_reference_branch() {
-    let Value::Array(cases) =
-        json::unmarshal(include_str!("../fixtures/type_parameter_references/regressions.json"))
-            .unwrap()
-    else {
-        panic!()
-    };
-    let base = std::env::current_dir().unwrap().join("target/lint-type-parameter-references");
+/// Lints each case with every fix mode and compares the frames with the recorded tsgolint output.
+fn assert_matches_recorded_modes(rule: &str, directory: &str, cases: &str) {
+    let Value::Array(cases) = json::unmarshal(cases).unwrap() else { panic!() };
+    let base = std::env::current_dir().unwrap().join(directory);
     let file = base.join("a.ts").to_string_lossy().into_owned();
     for case in cases {
         let Value::Object(case) = case else { panic!() };
@@ -6940,7 +7063,7 @@ fn type_parameter_reference_traversal_matches_go_terminal_reference_branch() {
             ("version", Value::Integer(2)),
             ("configs", Value::Array(vec![protocol::object([
                 ("file_paths", Value::Array(vec![Value::String(file.clone())])),
-                ("rules", Value::Array(vec![protocol::object([("name", Value::String("no-unnecessary-type-parameters".into()))])])),
+                ("rules", Value::Array(vec![protocol::object([("name", Value::String(rule.into()))])])),
             ])])),
             ("source_overrides", Value::Object([
                 (file.clone(), case["source"].clone()),
@@ -6968,6 +7091,24 @@ fn type_parameter_reference_traversal_matches_go_terminal_reference_branch() {
             assert_eq!(frames, expected, "{:?} {flags:?}", case["name"]);
         }
     }
+}
+
+#[test]
+fn type_parameter_reference_traversal_matches_go_terminal_reference_branch() {
+    assert_matches_recorded_modes(
+        "no-unnecessary-type-parameters",
+        "target/lint-type-parameter-references",
+        include_str!("../fixtures/type_parameter_references/regressions.json"),
+    );
+}
+
+#[test]
+fn no_useless_default_assignment_keeps_defaults_for_contextual_parameters_with_initializers() {
+    assert_matches_recorded_modes(
+        "no-useless-default-assignment",
+        "target/lint-no-useless-default-assignment",
+        include_str!("../fixtures/no_useless_default_assignment/regressions.json"),
+    );
 }
 
 #[test]
@@ -7661,6 +7802,219 @@ fn run_external_code_lints_content_mapped_projects() {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected, "{flags:?} {env:?}");
     }
+}
+
+// Writes `files` under `target/<name>`, with testdata/contentmapper/header-mapper installed beside them.
+fn write_header_mapper_project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let mapper = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/contentmapper/header-mapper");
+    let base = std::env::current_dir().unwrap().join("target").join(name);
+    let _ = std::fs::remove_dir_all(&base);
+    for file in ["package.json", "mapper.mjs"] {
+        let to = base.join("node_modules/header-mapper").join(file);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(mapper.join(file), to).unwrap();
+    }
+    for (to, text) in files {
+        let to = base.join(to);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, text).unwrap();
+    }
+    base
+}
+
+// The semantic diagnostics of `files` as (file under `base`, id, the text of the range, or a tsconfig error's help).
+fn semantic_diagnostics_under(
+    base: &std::path::Path,
+    files: &[&str],
+    flags: &[&str],
+    env: &[(&str, &str)],
+) -> Vec<(String, String, String)> {
+    let base = tsrs_core::tspath::normalize_slashes(&base.to_string_lossy());
+    let input = json::marshal(&protocol::object([
+        ("version", Value::Integer(2)),
+        (
+            "configs",
+            Value::Array(vec![protocol::object([
+                (
+                    "file_paths",
+                    Value::Array(
+                        files.iter().map(|file| Value::String(format!("{base}/{file}"))).collect(),
+                    ),
+                ),
+                ("rules", Value::Array(Vec::new())),
+            ])]),
+        ),
+        ("report_semantic", Value::Bool(true)),
+    ]))
+    .unwrap();
+    let (status, frames) = run_raw_with_env(&input, flags, env);
+    assert_eq!(status, 0, "{frames:?}");
+    frames
+        .into_iter()
+        .map(|(_, value)| {
+            let Value::Object(diagnostic) = value else { panic!("{value:?}") };
+            let Value::String(path) = &diagnostic["file_path"] else { panic!("{diagnostic:?}") };
+            let Value::Object(message) = &diagnostic["message"] else { panic!("{diagnostic:?}") };
+            let Value::String(id) = &message["id"] else { panic!("{diagnostic:?}") };
+            let detail = if let Some(Value::String(help)) = message.get("help") {
+                help.clone()
+            } else {
+                let Value::Object(range) = &diagnostic["range"] else { panic!("{diagnostic:?}") };
+                let [Value::Number(pos), Value::Number(end)] = [&range["pos"], &range["end"]]
+                else {
+                    panic!("{diagnostic:?}")
+                };
+                std::fs::read_to_string(path).unwrap()[*pos as usize..*end as usize].to_owned()
+            };
+            let file = path.strip_prefix(&format!("{base}/")).unwrap_or(path).to_owned();
+            (file, id.clone(), detail)
+        })
+        .collect()
+}
+
+#[test]
+fn run_external_code_maps_a_referenced_projects_files_with_its_own_content_mappers() {
+    // #1429: the root tsconfig has no content mappers of its own and includes app/main.ts, which imports a file that
+    // `app`'s mappers map. Linting a root file reported `app`'s mappers as needing `--runExternalCode` even with the
+    // flag, as only the root's mappers were opened. uses.ts needs the types the mapped App.vue exports.
+    let base = write_header_mapper_project(
+        "lint-referenced-content-mappers",
+        &[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "strict": true, "types": [] }, "references": [{ "path": "./app" }] }"#,
+            ),
+            (
+                "app/tsconfig.json",
+                r#"{
+  "compilerOptions": { "composite": true, "strict": true, "types": [] },
+  "contentMappers": [{ "package": "header-mapper", "extensions": [".vue"] }]
+}"#,
+            ),
+            ("app/main.ts", "import './App.vue'\n"),
+            ("app/App.vue", "export const count = 3\n"),
+            ("test.ts", "export const x = 1\n"),
+            (
+                "uses.ts",
+                "import { count } from './app/App.vue'\nexport const total: string = count\n",
+            ),
+        ],
+    );
+    let files = ["test.ts", "uses.ts"];
+    let flag_required = [(
+        "app/tsconfig.json".into(),
+        "tsconfig-error".into(),
+        "Content mappers require the '--runExternalCode' command line flag to be enabled.".into(),
+    )];
+
+    assert_eq!(semantic_diagnostics_under(&base, &["test.ts"], &[], &[]), flag_required);
+    assert_eq!(semantic_diagnostics_under(&base, &files, &[], &[]), flag_required);
+    for (flags, env) in
+        [(&["--runExternalCode"][..], &[][..]), (&[], &[("TSRS_LINT_RUN_EXTERNAL_CODE", "1")])]
+    {
+        assert_eq!(
+            semantic_diagnostics_under(&base, &["test.ts"], flags, env),
+            [],
+            "test.ts only {flags:?} {env:?}"
+        );
+        assert_eq!(
+            semantic_diagnostics_under(&base, &files, flags, env),
+            [("uses.ts".into(), "TS2322".into(), "total".into())],
+            "{flags:?} {env:?}"
+        );
+    }
+}
+
+#[test]
+fn run_external_code_maps_files_with_the_mappers_of_the_root_and_its_transitive_references() {
+    // The root maps `.bar` files with its own mapper and reaches `app`, whose mapper maps `.vue`, through `mid`,
+    // which `app` references back. Disjoint extensions ensure `app/App.vue` is routed to `app`'s mapper project.
+    let base = write_header_mapper_project(
+        "lint-transitive-referenced-content-mappers",
+        &[
+            (
+                "tsconfig.json",
+                r#"{
+  "compilerOptions": { "strict": true, "types": [] },
+  "files": ["uses.ts"],
+  "contentMappers": [{ "package": "header-mapper", "extensions": [".bar"] }],
+  "references": [{ "path": "./mid" }]
+}"#,
+            ),
+            (
+                "mid/tsconfig.json",
+                r#"{ "compilerOptions": { "composite": true, "types": [] }, "files": ["mid.ts"], "references": [{ "path": "../app" }] }"#,
+            ),
+            ("mid/mid.ts", "export const m = 1\n"),
+            (
+                "app/tsconfig.json",
+                r#"{
+  "compilerOptions": { "composite": true, "strict": true, "types": [] },
+  "contentMappers": [{ "package": "header-mapper", "extensions": [".vue"] }],
+  "references": [{ "path": "../mid" }]
+}"#,
+            ),
+            ("app/App.vue", "export const count = 3\n"),
+            ("root.bar", "export const label = 'items'\n"),
+            (
+                "uses.ts",
+                "import { count } from './app/App.vue'\nimport { label } from './root.bar'\n\
+                 export const a: string = count\nexport const b: number = label\n",
+            ),
+        ],
+    );
+
+    assert_eq!(
+        semantic_diagnostics_under(&base, &["uses.ts"], &["--runExternalCode"], &[]),
+        [
+            ("uses.ts".into(), "TS2322".into(), "a".into()),
+            ("uses.ts".into(), "TS2322".into(), "b".into())
+        ]
+    );
+}
+
+#[test]
+fn run_external_code_maps_root_files_when_a_reference_cycles_back_to_root() {
+    // A referenced project cycling back to the root config must reuse the root's own command line rather than
+    // parsing a second copy whose mappers are skipped by `new_content_mapper_projects`.
+    let base = write_header_mapper_project(
+        "lint-root-cycle-content-mappers",
+        &[
+            (
+                "tsconfig.json",
+                r#"{
+  "compilerOptions": { "composite": true, "strict": true, "types": [] },
+  "contentMappers": [{ "package": "header-mapper", "extensions": [".bar"] }],
+  "include": ["uses.ts", "root.bar"],
+  "references": [{ "path": "./app" }]
+}"#,
+            ),
+            (
+                "app/tsconfig.json",
+                r#"{
+  "compilerOptions": { "composite": true, "strict": true, "types": [] },
+  "contentMappers": [{ "package": "header-mapper", "extensions": [".vue"] }],
+  "references": [{ "path": ".." }]
+}"#,
+            ),
+            ("app/App.vue", "export const count = 3\n"),
+            ("root.bar", "export const label = 'items'\n"),
+            (
+                "uses.ts",
+                "import { count } from './app/App.vue'\nimport { label } from './root.bar'\n\
+                 export const a: string = count\nexport const b: number = label\n",
+            ),
+        ],
+    );
+
+    assert_eq!(
+        semantic_diagnostics_under(&base, &["uses.ts"], &["--runExternalCode"], &[]),
+        [
+            ("uses.ts".into(), "TS2322".into(), "a".into()),
+            ("uses.ts".into(), "TS2322".into(), "b".into())
+        ]
+    );
 }
 
 #[test]

@@ -33,8 +33,8 @@ and suggestions before its implementation commit. Upstream skips remain explicit
 | no-unnecessary-type-conversion | Updated to 545623a6 (tsgolint #1596) |
 | no-unnecessary-type-arguments | Updated to c03595f3 |
 | no-unnecessary-type-parameters | Updated to Go HEAD |
-| no-unnecessary-type-assertion | Updated to 10bed749 |
-| no-useless-default-assignment | Updated to 32380555 |
+| no-unnecessary-type-assertion | Updated to 376455db (tsgolint #1511, #1514, #1515) |
+| no-useless-default-assignment | Updated to 32380555, plus ef357f56 (tsgolint #1550) |
 | no-unsafe-argument | Updated to Go HEAD |
 | no-unsafe-assignment | Updated to 0b56f6a8 |
 | no-unsafe-call | Updated to Go HEAD |
@@ -65,7 +65,7 @@ and suggestions before its implementation commit. Upstream skips remain explicit
 | restrict-plus-operands | Updated to Go HEAD |
 | restrict-template-expressions | Updated to c21e8f5e |
 | return-await | Updated to Go HEAD |
-| strict-boolean-expressions | Updated to Go HEAD |
+| strict-boolean-expressions | Updated to 3e814af2 (tsgolint #1296) |
 | strict-void-return | Updated to Go HEAD |
 | switch-exhaustiveness-check | Updated to Go HEAD |
 | unbound-method | Updated to e03ef6e1 |
