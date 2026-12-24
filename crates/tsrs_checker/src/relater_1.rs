@@ -223,6 +223,17 @@ impl Checker {
             return false;
         }
         if relation != self.identity_relation {
+            // tsrs: `is_related_to_ex` starts with the same test. Making it here saves the setup: a property name is
+            // compared with every template key of a type, and Sequelize's `where` types have hundreds of them.
+            if target.flags().intersects(TypeFlags::TemplateLiteral)
+                && self.is_definitely_not_related_to_template_literal(
+                    source,
+                    target.as_template_literal_type(),
+                    relation,
+                )
+            {
+                return false;
+            }
             if relation == self.comparable_relation
                 && !target.flags().intersects(TypeFlags::Never)
                 && self.is_simple_type_related_to(target, source, relation, None)
@@ -2284,6 +2295,63 @@ impl Checker {
             found.resize(properties.len(), None);
         }
         None
+    }
+}
+
+/// Shorter lists are always walked in full, without `Checker::pick_properties`.
+pub(crate) const MANY_PROPERTIES: usize = 16;
+
+impl Checker {
+    /// tsrs-only: picks from `properties`, all properties of `target`, those that `source` can have, in the same order,
+    /// if `source` has few members. Looking up any other one finds nothing and has no effect. `None` means that all are
+    /// to be visited.
+    ///
+    /// The design is from ts-rattle (<https://github.com/pingdotgg/ts-rattle>, MIT, Copyright (c) 2026 T3 Tools Inc.;
+    /// `places_to_pair` in its `relater_p2.rt`): go from the source's members to the target's properties, and add those
+    /// that `Object` or `Function` can have.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pick_properties(
+        &mut self,
+        source: &ResolvedPropertySource,
+        target: P<Type>,
+        properties: &'static [P<Symbol>],
+    ) -> Option<PropertyWalk> {
+        let members = match get_lazy_state(source.t) {
+            Some(lazy) => &lazy.get().layout.get().members,
+            None => source.t.as_structured_type().members()?.get(),
+        };
+        if members.len() * 2 > properties.len() || properties.len() >= usize::from(u16::MAX) {
+            return None;
+        }
+        let filter = self.augment_filter?;
+        // Types with a shared layout share a table. Any other type has its own, valid only for the same property list:
+        // the list can be a different one while the type's members are being resolved.
+        let key = match get_lazy_state(target) {
+            Some(lazy) if lazy.layout.members.len() != properties.len() => return None,
+            Some(lazy) => (true, lazy.layout.id),
+            None => (false, target.id.0),
+        };
+        let list = match self.long_property_lists.entry(key) {
+            Entry::Occupied(list) if key.0 || std::ptr::eq(list.get().properties, properties) => {
+                list.into_mut()
+            }
+            // Many types are compared only once, so the table is built the second time.
+            entry => {
+                entry.insert_entry(LongPropertyList { properties, names: None });
+                return None;
+            }
+        };
+        let names = list.names.get_or_insert_with(|| PropertyNames::new(properties, &filter));
+        let mut places = names.augmented.clone();
+        for i in 0..members.len() {
+            let key = members.hashed_key_at(i);
+            let is_named = |&place: &u16| properties[place as usize].name() == key.name();
+            places.extend(names.places.find(key.index_hash(), is_named));
+        }
+        places.sort_unstable();
+        places.dedup();
+        Some(PropertyWalk { epoch: source.epoch, places, next: 0, visits_all: false })
     }
 }
 

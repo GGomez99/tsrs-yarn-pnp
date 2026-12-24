@@ -1124,6 +1124,8 @@ pub struct Checker {
     pub(crate) file_index_map: FxHashMap<P<SourceFile>, usize>,
     /// `source_file_and_index_of_node` (utilities.rs): (node key, file key, file index); key 0 is an empty slot.
     pub(crate) node_file_cache: Vec<(tsrs_core::ptr::PKey, tsrs_core::ptr::PKey, usize)>,
+    /// Reused buffer of `sort_symbols_by_place`.
+    pub(crate) placed_symbols: Vec<(u64, P<Symbol>)>,
     pub type_count: u32,
     pub symbol_count: u32,
     pub(crate) signature_count: u32,
@@ -1364,6 +1366,9 @@ pub struct Checker {
         reason = "The outer option records whether a result is available; the inner option records an absent value."
     )]
     pub(crate) unmatched_found_pool: Vec<Vec<Option<Option<P<Symbol>>>>>,
+    /// tsrs-only: the tables of `Checker::pick_properties` (`relater_1.rs`), by layout id or type id. Cleared with each
+    /// new `augment_filter`, which is dropped whenever a type's members are reset.
+    pub(crate) long_property_lists: FxHashMap<(bool, u32), crate::relater_types::LongPropertyList>,
     /// Reused buffers for `some_property_reduces_to_never` (`checker_11.rs`), one per nested call.
     pub(crate) name_counts_pool: Vec<crate::checker_11::NameCounts>,
     /// `contextual_property_type_of_large_union` (`checker_15.rs`): per (union, name hash), the name, the
@@ -1722,6 +1727,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         files,
         file_index_map: create_file_index_map(files),
         node_file_cache: Vec::new(),
+        placed_symbols: Vec::new(),
         type_count: 0,
         symbol_count: 0,
         signature_count: 0,
@@ -1890,6 +1896,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         lazy_member_stats: tsrs_core::lazymembers::LazyMemberStats::default(),
         augment_filter: None,
         unmatched_found_pool: Vec::new(),
+        long_property_lists: FxHashMap::default(),
         name_counts_pool: Vec::new(),
         contextual_relevant: FxHashMap::default(),
         discriminant_property_types: FxHashMap::default(),
@@ -2349,6 +2356,7 @@ impl Checker {
             enum_nan_literal_types: base.enum_nan_literal_types.clone(),
             indexed_access_types: crate::basedmap::Based::over(&base.indexed_access_types),
             node_file_cache: Vec::new(),
+            placed_symbols: Vec::new(),
             last_emit_module_format: None,
             indexed_access_union_memo: FxHashMap::default(),
             index_type_memo: FxHashMap::default(),
@@ -2460,6 +2468,7 @@ impl Checker {
             lazy_member_stats: base.lazy_member_stats,
             augment_filter: base.augment_filter,
             unmatched_found_pool: Vec::new(),
+            long_property_lists: FxHashMap::default(),
             name_counts_pool: Vec::new(),
             contextual_relevant: FxHashMap::default(),
             discriminant_property_types: FxHashMap::default(),
