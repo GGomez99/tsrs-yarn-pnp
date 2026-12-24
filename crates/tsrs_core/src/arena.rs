@@ -260,15 +260,7 @@ impl Arena {
         // Compressed pointers: thread-arena chunks stop doubling at `MAX_CHUNK`, since every chunk takes its size out
         // of the fixed reservation, touched or not.
         let next = if self.is_region() {
-            let raw = (self.capacity.get() / 4).max(PAGE);
-            // Non-large-slab regions stay under the slab-carve threshold while < 4 MiB so `region.trim()`
-            // returns unused tails to the shared 1 MiB slab; larger regions (checkers/programs) grow in
-            // exact `SLAB_SIZE` chunks so every chunk reuses `SLAB_CACHE` instead of uncacheable odd sizes.
-            if !self.large_slabs && raw > SLAB_SIZE / 4 {
-                if self.capacity.get() < SLAB_SIZE * 4 { SLAB_SIZE / 4 } else { SLAB_SIZE }
-            } else {
-                raw
-            }
+            (self.capacity.get() / 4).max(PAGE)
         } else {
             #[cfg(any(compressed_ptrs, target_pointer_width = "32"))]
             {
@@ -637,7 +629,7 @@ impl Drop for CurrentSlab {
 #[cfg(compressed_ptrs)]
 static SLAB_CACHE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 #[cfg(compressed_ptrs)]
-const SLAB_CACHE_MAX: usize = 128;
+const SLAB_CACHE_MAX: usize = 64;
 
 fn new_slab(size: usize, live: usize) -> *const Slab {
     let size = size.div_ceil(PAGE) * PAGE;
@@ -1176,7 +1168,6 @@ impl std::fmt::Debug for Region {
 pub struct RegionScope {
     token: u64,
     region: Option<Region>,
-    saved_scratch: Option<(*const Arena, *const Arena, *const Arena)>,
     // Thread-bound: the scope edits the thread's target stack.
     _not_send: std::marker::PhantomData<*const ()>,
 }
@@ -1190,29 +1181,12 @@ impl RegionScope {
         });
         SCOPES.with(|s| s.borrow_mut().push((token, arena)));
         CURRENT.with(|c| c.set(arena));
-        RegionScope { token, region, saved_scratch: None, _not_send: std::marker::PhantomData }
-    }
-
-    fn pause_scratch(mut self) -> RegionScope {
-        let saved = SCRATCH.with(|s| {
-            let cur = s.get();
-            if cur.0.is_null() {
-                None
-            } else {
-                s.set((std::ptr::null(), std::ptr::null(), std::ptr::null()));
-                Some(cur)
-            }
-        });
-        self.saved_scratch = saved;
-        self
+        RegionScope { token, region, _not_send: std::marker::PhantomData }
     }
 }
 
 impl Drop for RegionScope {
     fn drop(&mut self) {
-        if let Some(saved) = self.saved_scratch {
-            SCRATCH.with(|s| s.set(saved));
-        }
         SCOPES.with(|s| {
             let mut s = s.borrow_mut();
             if let Some(i) = s.iter().rposition(|&(t, _)| t == self.token) {
@@ -1340,11 +1314,11 @@ pub fn enter_owner(addr: usize) -> Option<RegionScope> {
         return escape_scratch_unless_inside(addr);
     }
     Some(match Region::containing(addr) {
-        Some(region) => region.enter().pause_scratch(),
+        Some(region) => region.enter(),
         // Scratch regions are not registered: an object of the one entered on this thread (a checker's, a file's
         // emit) keeps its data there, as when no region is registered, instead of leaking it into the thread arena.
         None if scratch_contains(addr) => return None,
-        None => enter_thread_arena().pause_scratch(),
+        None => enter_thread_arena(),
     })
 }
 
@@ -1367,7 +1341,7 @@ pub fn enter_table_owner(addr: usize) -> Option<RegionScope> {
         Some(region) if std::ptr::eq(&raw const *region.0.arena, current) => None,
         // As in `enter_owner`: a table in the scratch region entered on this thread, which is the current target.
         None if std::ptr::eq(scratch_arena(), current) && scratch_contains(addr) => None,
-        _ => Some(enter_thread_arena().pause_scratch()),
+        _ => Some(enter_thread_arena()),
     }
 }
 
@@ -1507,8 +1481,7 @@ fn escape_scratch_unless_inside(addr: usize) -> Option<RegionScope> {
     if scratch_arena().is_null() || scratch_contains(addr) {
         return None;
     }
-    let scope = escape_scratch().unwrap_or_else(|| RegionScope::push(current_target(), None));
-    Some(scope.pause_scratch())
+    escape_scratch()
 }
 
 /// Whether a scratch region is entered on this thread.

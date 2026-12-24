@@ -135,11 +135,7 @@ pub fn enable_lazy_dts() {
 /// the symbols of lists bound while their file was bound (lists bound here, on first read, are not counted).
 fn bind_lazy_list(record: &LazyNodeList, file: P<SourceFile>, nodes: &'static [P<Node>]) {
     let ctx = record.bind_context().expect("a deferred list's binder state");
-    let mut b = Binder::new_for_lazy_list(file, &ctx);
-    b.bind_each(nodes);
-    if !b.bind_diagnostics.is_empty() {
-        record.set_bind_diagnostics(tsrs_core::alloc_slice(&b.bind_diagnostics));
-    }
+    Binder::new_for_lazy_list(file, &ctx).bind_each(nodes);
 }
 
 fn new_flow_node_value(

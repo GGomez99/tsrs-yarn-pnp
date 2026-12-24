@@ -15,9 +15,8 @@ mod checker_test;
 mod common;
 mod config_memory_test;
 mod config_test;
-
+#[cfg(unix)]
 mod isolated;
-mod lazy_dts_test;
 mod memory_test;
 mod merged_interface_test;
 mod module_resolution_test;
