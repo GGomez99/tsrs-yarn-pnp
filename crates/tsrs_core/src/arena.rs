@@ -260,15 +260,7 @@ impl Arena {
         // Compressed pointers: thread-arena chunks stop doubling at `MAX_CHUNK`, since every chunk takes its size out
         // of the fixed reservation, touched or not.
         let next = if self.is_region() {
-            let raw = (self.capacity.get() / 4).max(PAGE);
-            // Non-large-slab regions stay under the slab-carve threshold while < 4 MiB so `region.trim()`
-            // returns unused tails to the shared 1 MiB slab; larger regions (checkers/programs) grow in
-            // exact `SLAB_SIZE` chunks so every chunk reuses `SLAB_CACHE` instead of uncacheable odd sizes.
-            if !self.large_slabs && raw > SLAB_SIZE / 4 {
-                if self.capacity.get() < SLAB_SIZE * 4 { SLAB_SIZE / 4 } else { SLAB_SIZE }
-            } else {
-                raw
-            }
+            (self.capacity.get() / 4).max(PAGE)
         } else {
             #[cfg(any(compressed_ptrs, target_pointer_width = "32"))]
             {
@@ -637,7 +629,7 @@ impl Drop for CurrentSlab {
 #[cfg(compressed_ptrs)]
 static SLAB_CACHE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 #[cfg(compressed_ptrs)]
-const SLAB_CACHE_MAX: usize = 128;
+const SLAB_CACHE_MAX: usize = 64;
 
 fn new_slab(size: usize, live: usize) -> *const Slab {
     let size = size.div_ceil(PAGE) * PAGE;
